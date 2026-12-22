@@ -1,12 +1,13 @@
 # Kizra fork manifest.
 #
-# Every upstream-owned file the fork edits is listed here with an owner and the
-# reason. `script/fork-check` fails CI when a listed file is missing, when a
-# seam has no owner, or when the fork crate stops being wired into the build.
+# Every upstream-owned file the fork edits is listed here with an owner, a
+# measured line budget and the reason. `script/fork-check` fails CI when a
+# listed file is missing, a seam has no owner or budget, or the fork crate
+# stops being wired into the build.
 #
-# `max_lines` is the budget for the fork's own lines in that file. It is checked
-# once a stable upstream base ref is available to diff against; until then it is
-# the number reviewers hold the change to.
+# `max_lines` is the fork's added lines measured against the last upstream
+# merge (v1.32.0 merge, cc265713d2) on 2026-12-22. Rebudget it when the
+# upstream base moves; never raise it without a reason.
 
 [branding]
 name = "Kizra"
@@ -16,15 +17,41 @@ upstream = "zed-industries/zed"
 
 [seams]
 
-"crates/paths/src/paths.rs" = { owner = "identity", max_lines = 12, reason = "APP_NAME and the derived path names." }
-"crates/zed/Cargo.toml" = { owner = "identity", max_lines = 8, reason = "Binary name, default-run, and the fork dependency." }
-"crates/zed/src/main.rs" = { owner = "fork-init", max_lines = 4, reason = "The single kizra_fork::init call site." }
-"crates/cli/src/main.rs" = { owner = "identity", max_lines = 24, reason = "Editor/libexec lookup, socket name, URL prefixes." }
-"crates/release_channel/src/lib.rs" = { owner = "identity", max_lines = 24, reason = "Display names and app ids." }
-"crates/auto_update/src/auto_update.rs" = { owner = "update", max_lines = 32, reason = "Release repo, asset names, install layout." }
-"crates/zed/src/zed.rs" = { owner = "ui", max_lines = 6, reason = "About window identity." }
-"crates/zed/src/zed/open_listener.rs" = { owner = "identity", max_lines = 10, reason = "CLI socket and kizra:// scheme." }
-"script/bundle-linux" = { owner = "packaging", max_lines = 40, reason = "Linux bundle layout and artifact name." }
-"script/install.sh" = { owner = "packaging", max_lines = 40, reason = "Linux installer paths." }
-"script/uninstall.sh" = { owner = "packaging", max_lines = 30, reason = "Linux removal paths." }
-".github/workflows/mcp-nightly.yml" = { owner = "ci", max_lines = 30, reason = "Fork repo slug, guards, artifact names." }
+"crates/cli/src/main.rs" = { owner = "identity", max_lines = 13, reason = "Fork identity, app-id, socket and scheme strings." }
+"crates/paths/src/paths.rs" = { owner = "identity", max_lines = 8, reason = "Fork identity, app-id, socket and scheme strings." }
+"crates/release_channel/src/lib.rs" = { owner = "identity", max_lines = 16, reason = "Fork identity, app-id, socket and scheme strings." }
+"crates/zed/src/zed/open_listener.rs" = { owner = "identity", max_lines = 8, reason = "Fork identity, app-id, socket and scheme strings." }
+"crates/zed/src/zed/open_url_modal.rs" = { owner = "identity", max_lines = 1, reason = "Fork identity, app-id, socket and scheme strings." }
+"crates/zed/src/zed/windows_only_instance.rs" = { owner = "identity", max_lines = 1, reason = "Fork identity, app-id, socket and scheme strings." }
+"Cargo.lock" = { owner = "deps", max_lines = 8, reason = "Workspace wiring for fork-owned code and the lockfile." }
+"Cargo.toml" = { owner = "deps", max_lines = 2, reason = "Workspace wiring for fork-owned code and the lockfile." }
+"crates/zed/Cargo.toml" = { owner = "deps", max_lines = 17, reason = "Workspace wiring for fork-owned code and the lockfile." }
+"crates/auto_update/src/auto_update.rs" = { owner = "update", max_lines = 122, reason = "Updater repo, assets, install layout and retry handling." }
+"crates/github_releases/src/releases.rs" = { owner = "update", max_lines = 26, reason = "Updater repo, assets, install layout and retry handling." }
+"crates/title_bar/src/update_version.rs" = { owner = "update", max_lines = 3, reason = "Updater repo, assets, install layout and retry handling." }
+"crates/agent_ui/src/conversation_view.rs" = { owner = "ui", max_lines = 1, reason = "Product-facing Kizra strings." }
+"crates/agent_ui/src/system_notifications.rs" = { owner = "ui", max_lines = 1, reason = "Product-facing Kizra strings." }
+"crates/onboarding/src/onboarding.rs" = { owner = "ui", max_lines = 1, reason = "Product-facing Kizra strings." }
+"crates/title_bar/src/title_bar.rs" = { owner = "ui", max_lines = 3, reason = "Product-facing Kizra strings." }
+"crates/util/src/util.rs" = { owner = "ui", max_lines = 3, reason = "Product-facing Kizra strings." }
+"crates/zed/src/main.rs" = { owner = "ui", max_lines = 5, reason = "Product-facing Kizra strings." }
+"crates/zed/src/zed.rs" = { owner = "ui", max_lines = 1, reason = "Product-facing Kizra strings." }
+"crates/zed/src/zed/app_menus.rs" = { owner = "ui", max_lines = 4, reason = "Product-facing Kizra strings." }
+"crates/zed/src/zed/move_to_applications.rs" = { owner = "ui", max_lines = 6, reason = "Product-facing Kizra strings." }
+"assets/settings/default.json" = { owner = "theme", max_lines = 12, reason = "Default theme and the readability override." }
+"crates/theme/src/theme.rs" = { owner = "theme", max_lines = 7, reason = "Default theme and the readability override." }
+"crates/zed/resources/flatpak/manifest-template.json" = { owner = "packaging", max_lines = 5, reason = "Packaging paths, app ids and artifact names." }
+"crates/zed/resources/snap/snapcraft.yaml.in" = { owner = "packaging", max_lines = 7, reason = "Packaging paths, app ids and artifact names." }
+"crates/zed/resources/zed.desktop.in" = { owner = "packaging", max_lines = 2, reason = "Packaging paths, app ids and artifact names." }
+"nix/build.nix" = { owner = "packaging", max_lines = 10, reason = "Packaging paths, app ids and artifact names." }
+"script/bundle-linux" = { owner = "packaging", max_lines = 19, reason = "Packaging paths, app ids and artifact names." }
+"script/flatpak/bundle-flatpak" = { owner = "packaging", max_lines = 9, reason = "Packaging paths, app ids and artifact names." }
+"script/install.sh" = { owner = "packaging", max_lines = 26, reason = "Packaging paths, app ids and artifact names." }
+"script/snap-build" = { owner = "packaging", max_lines = 7, reason = "Packaging paths, app ids and artifact names." }
+"script/uninstall.sh" = { owner = "packaging", max_lines = 15, reason = "Packaging paths, app ids and artifact names." }
+".github/workflows/mcp-nightly.yml" = { owner = "ci", max_lines = 16, reason = "Fork repo slug, build guards and artifact names." }
+".github/workflows/sync-upstream.yml" = { owner = "ci", max_lines = 1, reason = "Fork repo slug, build guards and artifact names." }
+"README.md" = { owner = "docs", max_lines = 2, reason = "Fork documentation and sync policy." }
+"docs/fork-sync.md" = { owner = "docs", max_lines = 8, reason = "Fork documentation and sync policy." }
+"docs/nightly-update-lag.md" = { owner = "docs", max_lines = 3, reason = "Fork documentation and sync policy." }
+".gitignore" = { owner = "repo", max_lines = 3, reason = "Agent scratch state stays untracked." }
