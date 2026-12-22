@@ -164,7 +164,9 @@ impl Render for UpdateVersion {
                     .into_any_element()
             }
             AutoUpdateStatus::Errored { error } => {
-                let error_str = error.to_string();
+                // Show the whole chain: the outer context alone ("fetching
+                // releases from the fork") hides the actual cause.
+                let error_str = format!("{error:#}");
                 UpdateButton::errored(error_str)
                     .on_click(|_, window, cx| {
                         window.dispatch_action(Box::new(workspace::OpenLog), cx);

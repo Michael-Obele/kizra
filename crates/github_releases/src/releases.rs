@@ -1,4 +1,4 @@
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow};
 use futures::AsyncReadExt;
 use http_client::{AsyncBody, HttpClient, HttpRequestExt, Request, Url};
 use serde::{Deserialize, Deserializer};
@@ -69,11 +69,7 @@ pub async fn latest_github_release(
         .context("error reading latest release")?;
 
     if response.status().is_client_error() {
-        let text = String::from_utf8_lossy(body.as_slice());
-        bail!(
-            "status error {}, response: {text:?}",
-            response.status().as_u16()
-        );
+        return Err(github_response_error(response.status(), body.as_slice()));
     }
 
     let releases = match serde_json::from_slice::<Vec<GithubRelease>>(body.as_slice()) {
@@ -119,11 +115,7 @@ pub async fn get_release_by_tag_name(
         .context("error reading latest release")?;
 
     if status.is_client_error() {
-        let text = String::from_utf8_lossy(body.as_slice());
-        bail!(
-            "status error {}, response: {text:?}",
-            response.status().as_u16()
-        );
+        return Err(github_response_error(status, body.as_slice()));
     }
 
     let release = serde_json::from_slice::<GithubRelease>(body.as_slice()).map_err(|err| {
@@ -138,13 +130,33 @@ pub async fn get_release_by_tag_name(
     Ok(release)
 }
 
+fn github_response_error(status: http_client::http::StatusCode, body: &[u8]) -> anyhow::Error {
+    let text = String::from_utf8_lossy(body);
+    // GitHub reports both exhausted primary limits and secondary limits this
+    // way, and the bare JSON body does not tell the user what to do about it.
+    let rate_limit_hint = if status == http_client::http::StatusCode::TOO_MANY_REQUESTS
+        || text.to_ascii_lowercase().contains("rate limit")
+    {
+        "\n\nGitHub's API rate limit was reached. Set GITHUB_TOKEN (or GH_TOKEN) to authenticate these requests, or wait for the limit to reset."
+    } else {
+        ""
+    };
+    anyhow!(
+        "status error {}, response: {text:?}{rate_limit_hint}",
+        status.as_u16()
+    )
+}
+
 fn github_api_request(url: &str) -> Result<Request<AsyncBody>> {
     Request::get(url)
         .follow_redirects(http_client::RedirectPolicy::FollowAll)
         .timeout(GITHUB_RELEASE_REQUEST_TIMEOUT)
-        .when_some(std::env::var("GITHUB_TOKEN").ok(), |builder, token| {
-            builder.header("Authorization", format!("Bearer {}", token))
-        })
+        .when_some(
+            std::env::var("GITHUB_TOKEN")
+                .or_else(|_| std::env::var("GH_TOKEN"))
+                .ok(),
+            |builder, token| builder.header("Authorization", format!("Bearer {}", token)),
+        )
         .body(Default::default())
         .map_err(Into::into)
 }

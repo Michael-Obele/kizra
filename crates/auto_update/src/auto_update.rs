@@ -52,6 +52,35 @@ const REMOTE_SERVER_CACHE_LIMIT: usize = 5;
 /// The fork that publishes this build's releases.
 const RELEASES_REPO: &str = "Michael-Obele/zed";
 
+/// How many times a network request is attempted before an update fails.
+const UPDATE_REQUEST_MAX_ATTEMPTS: usize = 3;
+/// Base delay for the exponential backoff between update request retries.
+const UPDATE_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
+
+/// An HTTP status error (404, 403 rate limit, ...) will not change on a retry,
+/// while transport failures such as connection timeouts often do on a flaky
+/// network.
+fn is_retryable_update_error(error: &anyhow::Error) -> bool {
+    !error
+        .chain()
+        .any(|cause| cause.to_string().starts_with("status error "))
+}
+
+fn update_retry_delay(attempt: usize) -> Duration {
+    let factor = 1u32 << (attempt.saturating_sub(1).min(4) as u32);
+    (UPDATE_RETRY_BASE_DELAY * factor).min(Duration::from_secs(8))
+}
+
+/// Honours a server-provided `Retry-After` (in seconds), capped so a manual
+/// update check cannot stall the UI for minutes.
+fn retry_after_delay(headers: &http_client::http::HeaderMap) -> Option<Duration> {
+    headers
+        .get(http_client::http::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|seconds| Duration::from_secs(seconds).min(Duration::from_secs(10)))
+}
+
 #[cfg(target_os = "linux")]
 fn linux_rsync_install_hint() -> &'static str {
     let os_release = match std::fs::read_to_string("/etc/os-release") {
@@ -710,14 +739,33 @@ impl AutoUpdater {
         // This fork ships app builds from its own GitHub Releases. Remote server
         // binaries keep coming from cloud.zed.dev, so only the app asset is redirected.
         if release_channel == ReleaseChannel::Nightly && asset == "zed" {
-            let release = github_releases::latest_github_release(
-                RELEASES_REPO,
-                true,
-                true,
-                client.http_client(),
-            )
-            .await
-            .context("fetching releases from the fork")?;
+            let mut attempt = 0;
+            let release = loop {
+                attempt += 1;
+                match github_releases::latest_github_release(
+                    RELEASES_REPO,
+                    true,
+                    true,
+                    client.http_client(),
+                )
+                .await
+                {
+                    Ok(release) => break release,
+                    Err(error)
+                        if attempt < UPDATE_REQUEST_MAX_ATTEMPTS
+                            && is_retryable_update_error(&error) =>
+                    {
+                        let delay = update_retry_delay(attempt);
+                        log::warn!(
+                            "auto-update: fetching releases from the fork failed (attempt {attempt}/{UPDATE_REQUEST_MAX_ATTEMPTS}): {error:#}; retrying in {delay:?}"
+                        );
+                        cx.background_executor().timer(delay).await;
+                    }
+                    Err(error) => {
+                        return Err(error.context("fetching releases from the fork"));
+                    }
+                }
+            };
 
             return release_asset_for_arch(&release, arch);
         }
@@ -839,6 +887,7 @@ impl AutoUpdater {
             &target_path,
             fetched_release_data,
             client,
+            cx.background_executor(),
             move |progress| {
                 progress_entity.update(&mut progress_cx, |this, cx| {
                     if let AutoUpdateStatus::Downloading {
@@ -1114,11 +1163,43 @@ async fn download_release(
     target_path: &Path,
     release: ReleaseAsset,
     client: Arc<HttpClientWithUrl>,
+    background_executor: &BackgroundExecutor,
     mut on_progress: impl FnMut(Option<f32>),
 ) -> Result<()> {
+    let mut attempt = 0;
+    let mut response = loop {
+        attempt += 1;
+        let response = match client.get(&release.url, Default::default(), true).await {
+            Ok(response) => response,
+            Err(error) if attempt < UPDATE_REQUEST_MAX_ATTEMPTS => {
+                let delay = update_retry_delay(attempt);
+                log::warn!(
+                    "failed to request update download (attempt {attempt}/{UPDATE_REQUEST_MAX_ATTEMPTS}): {error:#}; retrying in {delay:?}"
+                );
+                background_executor.timer(delay).await;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+
+        let status = response.status();
+        if (status == http_client::http::StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
+            && attempt < UPDATE_REQUEST_MAX_ATTEMPTS
+        {
+            let delay = retry_after_delay(response.headers())
+                .unwrap_or_else(|| update_retry_delay(attempt));
+            log::warn!(
+                "update download was rejected with {status} (attempt {attempt}/{UPDATE_REQUEST_MAX_ATTEMPTS}); retrying in {delay:?}"
+            );
+            background_executor.timer(delay).await;
+            continue;
+        }
+
+        break response;
+    };
+
     let mut target_file = File::create(&target_path).await?;
 
-    let mut response = client.get(&release.url, Default::default(), true).await?;
     anyhow::ensure!(
         response.status().is_success(),
         "failed to download update: {:?}",
@@ -1576,7 +1657,7 @@ mod tests {
         };
 
         let reported = Rc::new(std::cell::RefCell::new(Vec::<f32>::new()));
-        download_release(&target_path, release, client, {
+        download_release(&target_path, release, client, &cx.background_executor, {
             let reported = reported.clone();
             move |fraction| {
                 if let Some(fraction) = fraction {
@@ -1636,7 +1717,7 @@ mod tests {
         };
 
         let reported = Rc::new(std::cell::RefCell::new(Vec::<Option<f32>>::new()));
-        download_release(&target_path, release, client, {
+        download_release(&target_path, release, client, &cx.background_executor, {
             let reported = reported.clone();
             move |fraction| {
                 reported.borrow_mut().push(fraction);
@@ -2000,5 +2081,26 @@ mod tests {
             newer_version, None,
             "the commit that published the release must not be offered as an update"
         );
+    }
+
+    #[test]
+    fn test_update_retry_delay_backs_off_and_is_capped() {
+        assert_eq!(update_retry_delay(1), Duration::from_secs(1));
+        assert_eq!(update_retry_delay(2), Duration::from_secs(2));
+        assert_eq!(update_retry_delay(3), Duration::from_secs(4));
+        assert_eq!(update_retry_delay(20), Duration::from_secs(8));
+    }
+
+    #[test]
+    fn test_is_retryable_update_error_only_retries_transport_failures() {
+        assert!(is_retryable_update_error(&anyhow::anyhow!(
+            "error sending request: operation timed out"
+        )));
+
+        let status_error = anyhow::anyhow!("status error 429, response: \"rate limit\"");
+        assert!(!is_retryable_update_error(&status_error));
+
+        let contextual_status_error = status_error.context("fetching releases from the fork");
+        assert!(!is_retryable_update_error(&contextual_status_error));
     }
 }
