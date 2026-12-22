@@ -742,7 +742,7 @@ fn show_software_emulation_warning_if_needed(
         };
         let message = format!(
             db::indoc! {r#"
-            Zed uses {} for rendering and requires a compatible GPU.
+            Kizra uses {} for rendering and requires a compatible GPU.
 
             Currently you are using a software emulated GPU ({}) which
             will result in awful performance.
@@ -1586,7 +1586,7 @@ fn open_about_window(cx: &mut App) {
             let message: SharedString =
                 format!("{release_channel_name} {version} {debug} — unofficial test build").into();
             let modification_notice: SharedString = format!(
-                "Modified from zed-industries/zed on {}. Source: github.com/Michael-Obele/kizra",
+                "Modified from zed-industries/zed on {}. Source: github.com/Michael-Obele/kizra\nLicensed GPL-3.0-or-later.",
                 modification_date()
             )
             .into();

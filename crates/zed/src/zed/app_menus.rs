@@ -322,11 +322,16 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                         url: "https://zed.dev/docs".into(),
                     },
                 ),
-                MenuItem::action("Zed Repository", feedback::OpenZedRepo),
                 MenuItem::action(
-                    "Zed Twitter",
+                    "Kizra Repository",
                     super::OpenBrowser {
-                        url: "https://twitter.com/zeddotdev".into(),
+                        url: "https://github.com/Michael-Obele/kizra".into(),
+                    },
+                ),
+                MenuItem::action(
+                    "Report an Issue",
+                    super::OpenBrowser {
+                        url: "https://github.com/Michael-Obele/kizra/issues".into(),
                     },
                 ),
                 MenuItem::action(

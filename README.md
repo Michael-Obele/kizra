@@ -2,11 +2,16 @@
 > Remove this line to confirm you've reviewed this PR before submitting.
 
 > [!WARNING]
-> **This is an unofficial test build of Zed — not affiliated with, endorsed by, or connected
-> to Zed Industries, Inc.** "Zed" and the Zed logo are trademarks of Zed Industries, Inc.
-> It is a personal fork called Kizra that adds fast `#` MCP-server mentions and `@mcp` context-server
-> mentions ([PR #62906](https://github.com/zed-industries/zed/pull/62906)) to the Agent
-> Panel; the modification is also shown in the app's About window. Licensed GPL-3.0.
+> **Kizra is an unofficial fork of Zed. It is not affiliated with, endorsed by, or
+> connected to Zed Industries, Inc.** "Zed" and the Zed logo are trademarks of Zed
+> Industries, Inc. Kizra is licensed GPL-3.0-or-later; see [`NOTICE`](./NOTICE) and
+> [`TRADEMARKS.md`](./TRADEMARKS.md).
+
+Kizra is a Zed-based editor in two layers. The **base** tracks upstream Zed stable
+releases so security fixes arrive quickly. The **playground** adds opt-in
+customization: fast `#` MCP-server mentions, `@mcp` context-server mentions, UI and
+extension surfaces. Every playground feature has a setting to switch it off, so Kizra
+can behave like the base whenever you want.
 
 [![mcp-nightly](https://github.com/Michael-Obele/kizra/actions/workflows/mcp-nightly.yml/badge.svg)](https://github.com/Michael-Obele/kizra/actions/workflows/mcp-nightly.yml)
 
@@ -20,6 +25,13 @@ Unpacks to `~/.local/kizra-nightly.app` and installs `dev.kizra.Kizra-Nightly.de
 collides with an official Zed install. In-app updates are enabled and need `rsync` on your
 machine. Downloads and builds come from
 [this repo's releases](https://github.com/Michael-Obele/kizra/releases).
+
+### Upstream
+
+Built from [zed-industries/zed](https://github.com/zed-industries/zed). Stable tags are
+merged into `main`; the sync policy is in [`docs/fork-sync.md`](./docs/fork-sync.md).
+
+The rest of this file is upstream Zed's README, kept for attribution and developer docs.
 
 ---
 
