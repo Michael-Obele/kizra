@@ -141,6 +141,9 @@ jobs:
           ref: main
           fetch-depth: 0
 
+      - name: Check the fork manifest
+        run: script/fork-check
+
       - name: Guard the fork's patches
         run: |
           set -euo pipefail

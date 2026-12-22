@@ -1,0 +1,30 @@
+# Kizra fork manifest.
+#
+# Every upstream-owned file the fork edits is listed here with an owner and the
+# reason. `script/fork-check` fails CI when a listed file is missing, when a
+# seam has no owner, or when the fork crate stops being wired into the build.
+#
+# `max_lines` is the budget for the fork's own lines in that file. It is checked
+# once a stable upstream base ref is available to diff against; until then it is
+# the number reviewers hold the change to.
+
+[branding]
+name = "Kizra"
+binary = "kizra"
+app_id_linux = "dev.kizra.Kizra"
+upstream = "zed-industries/zed"
+
+[seams]
+
+"crates/paths/src/paths.rs" = { owner = "identity", max_lines = 12, reason = "APP_NAME and the derived path names." }
+"crates/zed/Cargo.toml" = { owner = "identity", max_lines = 8, reason = "Binary name, default-run, and the fork dependency." }
+"crates/zed/src/main.rs" = { owner = "fork-init", max_lines = 4, reason = "The single kizra_fork::init call site." }
+"crates/cli/src/main.rs" = { owner = "identity", max_lines = 24, reason = "Editor/libexec lookup, socket name, URL prefixes." }
+"crates/release_channel/src/lib.rs" = { owner = "identity", max_lines = 24, reason = "Display names and app ids." }
+"crates/auto_update/src/auto_update.rs" = { owner = "update", max_lines = 32, reason = "Release repo, asset names, install layout." }
+"crates/zed/src/zed.rs" = { owner = "ui", max_lines = 6, reason = "About window identity." }
+"crates/zed/src/zed/open_listener.rs" = { owner = "identity", max_lines = 10, reason = "CLI socket and kizra:// scheme." }
+"script/bundle-linux" = { owner = "packaging", max_lines = 40, reason = "Linux bundle layout and artifact name." }
+"script/install.sh" = { owner = "packaging", max_lines = 40, reason = "Linux installer paths." }
+"script/uninstall.sh" = { owner = "packaging", max_lines = 30, reason = "Linux removal paths." }
+".github/workflows/mcp-nightly.yml" = { owner = "ci", max_lines = 30, reason = "Fork repo slug, guards, artifact names." }

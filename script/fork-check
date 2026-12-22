@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Verifies that the fork manifest agrees with the tree.
+#
+# Run locally with `script/fork-check`, or in CI (mcp-nightly, prepare job).
+# It needs no build: it reads the manifest, the workspace manifests, and the
+# identity constants, so a broken fork wiring fails before an hour of compiling.
+
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+python3 - <<'PY'
+import pathlib
+import re
+import sys
+import tomllib
+
+problems = []
+
+manifest = tomllib.load(open("fork/fork.toml", "rb"))
+seams = manifest.get("seams", {})
+
+for path, seam in seams.items():
+    if not pathlib.Path(path).is_file():
+        problems.append(f"manifest lists a missing file: {path}")
+    if not seam.get("owner"):
+        problems.append(f"{path}: seam has no owner")
+    if not seam.get("reason"):
+        problems.append(f"{path}: seam has no reason")
+
+workspace = pathlib.Path("Cargo.toml").read_text()
+if '"crates/fork"' not in workspace:
+    problems.append("crates/fork is not a workspace member")
+if 'kizra_fork = { path = "crates/fork" }' not in workspace:
+    problems.append("crates/fork is not a workspace dependency")
+
+zed_manifest = pathlib.Path("crates/zed/Cargo.toml").read_text()
+if "kizra_fork.workspace = true" not in zed_manifest:
+    problems.append("crates/zed does not depend on fork")
+
+main_rs = pathlib.Path("crates/zed/src/main.rs").read_text()
+if "kizra_fork::init(cx)" not in main_rs:
+    problems.append("fork::init is not called in crates/zed/src/main.rs")
+
+paths_rs = pathlib.Path("crates/paths/src/paths.rs").read_text()
+match = re.search(r'APP_NAME: &str = "([^"]+)"', paths_rs)
+if not match:
+    problems.append("APP_NAME not found in crates/paths/src/paths.rs")
+else:
+    name = match.group(1)
+    binary = name.lower()
+    if f'name = "{binary}"' not in zed_manifest:
+        problems.append(f'[[bin]] name does not match APP_NAME ("{binary}")')
+    if f'default-run = "{binary}"' not in zed_manifest:
+        problems.append(f'default-run does not match APP_NAME ("{binary}")')
+
+if problems:
+    print("fork-check failed:")
+    for problem in problems:
+        print(f"  - {problem}")
+    sys.exit(1)
+
+print(f"fork-check OK: {len(seams)} seams, fork wired, identity consistent")
+PY
