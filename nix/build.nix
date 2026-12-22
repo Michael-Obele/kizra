@@ -391,15 +391,15 @@ craneLib.buildPackage (
 
 
           install -D "crates/zed/resources/app-icon-nightly@2x.png" \
-            "$out/share/icons/hicolor/1024x1024@2x/apps/zed.png"
+            "$out/share/icons/hicolor/1024x1024@2x/apps/kizra.png"
           install -D crates/zed/resources/app-icon-nightly.png \
-            $out/share/icons/hicolor/512x512/apps/zed.png
+            $out/share/icons/hicolor/512x512/apps/kizra.png
 
-          # TODO: icons should probably be named "zed-nightly"
+          # TODO: icons should probably be named "kizra-nightly"
           (
             export DO_STARTUP_NOTIFY="true"
             export APP_CLI="kizra"
-            export APP_ICON="zed"
+            export APP_ICON="kizra"
             export APP_NAME="Kizra Nightly"
             export APP_ARGS="%U"
             mkdir -p "$out/share/applications"

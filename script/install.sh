@@ -168,7 +168,7 @@ linux() {
         # Fallback for older tarballs
         cp "$src_dir/kizra$suffix.desktop" "${desktop_file_path}"
     fi
-    sed -i "s|Icon=zed|Icon=$HOME/.local/kizra$suffix.app/share/icons/hicolor/512x512/apps/zed.png|g" "${desktop_file_path}"
+    sed -i "s|Icon=kizra|Icon=$HOME/.local/kizra$suffix.app/share/icons/hicolor/512x512/apps/kizra.png|g" "${desktop_file_path}"
     sed -i "s|Exec=kizra|Exec=$HOME/.local/kizra$suffix.app/bin/kizra|g" "${desktop_file_path}"
 }
 
