@@ -41,7 +41,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
-  FORK_REPO: Michael-Obele/zed
+  FORK_REPO: ${{ vars.FORK_REPO || 'Michael-Obele/zed' }}
   UPSTREAM_REPO: zed-industries/zed
   # The runner's root filesystem guarantees only ~14 GB, so Cargo's output goes on
   # the large scratch disk instead. `script/bundle-linux:49` honours this variable.
@@ -151,15 +151,15 @@ jobs:
           test "$(cat crates/zed/RELEASE_CHANNEL)" = "nightly"
           # The fork's own app name, which keeps its config and data out of an
           # official Zed install.
-          grep -q 'APP_NAME: &str = "Zed-Nightly"' crates/paths/src/paths.rs
+          grep -q 'APP_NAME: &str = "Kizra"' crates/paths/src/paths.rs
           # The binary must match APP_NAME: upstream asserts this at compile time
           # (crates/zed/src/main.rs), and a sync that takes upstream's
           # crates/zed/Cargo.toml wholesale silently drops the rename and breaks
           # both architectures after an hour of compiling (Oct 2026).
-          grep -q 'name = "zed-nightly"' crates/zed/Cargo.toml
-          grep -q 'default-run = "zed-nightly"' crates/zed/Cargo.toml
-          grep -q '\-\-bin zed-nightly' script/bundle-linux
-          grep -q 'release/zed-nightly' script/bundle-linux
+          grep -q 'name = "kizra"' crates/zed/Cargo.toml
+          grep -q 'default-run = "kizra"' crates/zed/Cargo.toml
+          grep -q '\-\-bin kizra' script/bundle-linux
+          grep -q 'release/kizra' script/bundle-linux
           echo "All fork markers present."
 
       - name: Decide whether a release is due
@@ -304,8 +304,8 @@ jobs:
       - name: Upload the tarball
         uses: actions/upload-artifact@v4
         with:
-          name: zed-linux-${{ matrix.arch }}
-          path: ${{ env.CARGO_TARGET_DIR }}/release/zed-linux-${{ matrix.arch }}.tar.gz
+          name: kizra-linux-${{ matrix.arch }}
+          path: ${{ env.CARGO_TARGET_DIR }}/release/kizra-linux-${{ matrix.arch }}.tar.gz
           retention-days: 7
 
   release:
@@ -322,7 +322,7 @@ jobs:
       - name: Collect the tarballs
         uses: actions/download-artifact@v4
         with:
-          pattern: zed-linux-*
+          pattern: kizra-linux-*
           path: dist
           merge-multiple: true
 
@@ -330,7 +330,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum zed-linux-*.tar.gz > sha256sums.txt
+          sha256sum kizra-linux-*.tar.gz > sha256sums.txt
           cat sha256sums.txt
 
       - name: Create the prerelease
@@ -346,7 +346,7 @@ jobs:
           set -euo pipefail
           short_sha="${SHA:0:9}"
           cat > notes.md <<EOF
-          ## Unofficial test build — MCP context-server mentions
+          ## Unofficial test build — Kizra, MCP context-server mentions
 
           **This is an automated test build of a personal fork. It is not an official Zed release.**
 
@@ -371,9 +371,9 @@ jobs:
             --repo "$FORK_REPO" \
             --prerelease \
             --target "$SHA" \
-            --title "Unofficial MCP test build ${TAG}" \
+            --title "Unofficial Kizra test build ${TAG}" \
             --notes-file notes.md \
-            dist/zed-linux-*.tar.gz dist/sha256sums.txt
+            dist/kizra-linux-*.tar.gz dist/sha256sums.txt
 
   retention:
     needs: [release]

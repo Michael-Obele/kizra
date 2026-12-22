@@ -63,6 +63,9 @@ crates/docs_preprocessor/actions.json
 # Local planning notes
 /docs/plans/
 
+# Agent scratch state (SDD briefs, reports, progress ledger)
+.superpowers/
+
 .local*
 .cache
 script/sync-upstream

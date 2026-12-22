@@ -15,11 +15,11 @@ pub const EDITORCONFIG_NAME: &str = ".editorconfig";
 /// and state directory paths.
 ///
 /// Forks should change this to avoid colliding with Zed's user data. This fork
-/// uses `Zed-Nightly` so a nightly install never reads or writes the config, data,
+/// uses `Kizra` so a Kizra install never reads or writes the config, data,
 /// state, or logs of an official Zed install, and it must stay in sync with the
 /// binary name declared in `crates/zed/Cargo.toml` (see the assertion in
 /// `crates/zed/src/main.rs`).
-pub const APP_NAME: &str = "Zed-Nightly";
+pub const APP_NAME: &str = "Kizra";
 
 /// Lowercased form of [`APP_NAME`], for use in XDG-style paths on
 /// Linux/FreeBSD and the macOS `~/.config` fallback.
@@ -57,16 +57,16 @@ static CUSTOM_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// The resolved data directory, combining custom override or platform defaults.
 /// This is set once and cached for subsequent calls.
-/// On macOS, this is `~/Library/Application Support/Zed-Nightly`.
-/// On Linux/FreeBSD, this is `$XDG_DATA_HOME/zed-nightly`.
-/// On Windows, this is `%LOCALAPPDATA%\Zed-Nightly`.
+/// On macOS, this is `~/Library/Application Support/Kizra`.
+/// On Linux/FreeBSD, this is `$XDG_DATA_HOME/kizra`.
+/// On Windows, this is `%LOCALAPPDATA%\Kizra`.
 static CURRENT_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// The resolved config directory, combining custom override or platform defaults.
 /// This is set once and cached for subsequent calls.
-/// On macOS, this is `~/.config/zed-nightly`.
-/// On Linux/FreeBSD, this is `$XDG_CONFIG_HOME/zed-nightly`.
-/// On Windows, this is `%APPDATA%\Zed-Nightly`.
+/// On macOS, this is `~/.config/kizra`.
+/// On Linux/FreeBSD, this is `$XDG_CONFIG_HOME/kizra`.
+/// On Windows, this is `%APPDATA%\Kizra`.
 static CONFIG_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Returns the relative path to the zed_server directory on the ssh host.

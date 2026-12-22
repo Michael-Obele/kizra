@@ -58,10 +58,10 @@ main() {
 
     "$platform" "$@"
 
-    if [ "$(command -v zed)" = "$HOME/.local/bin/zed" ]; then
-        echo "Zed has been installed. Run with 'zed'"
+    if [ "$(command -v kizra)" = "$HOME/.local/bin/kizra" ]; then
+        echo "Kizra has been installed. Run with 'kizra'"
     else
-        echo "To run Zed from your terminal, you must add ~/.local/bin to your PATH"
+        echo "To run Kizra from your terminal, you must add ~/.local/bin to your PATH"
         echo "Run:"
 
         case "$SHELL" in
@@ -78,18 +78,18 @@ main() {
                 ;;
         esac
 
-        echo "To run Zed now, '~/.local/bin/zed'"
+        echo "To run Kizra now, '~/.local/bin/kizra'"
     fi
 }
 
 linux() {
     if [ -n "${ZED_BUNDLE_PATH:-}" ]; then
-        cp "$ZED_BUNDLE_PATH" "$temp/zed-linux-$arch.tar.gz"
+        cp "$ZED_BUNDLE_PATH" "$temp/kizra-linux-$arch.tar.gz"
     else
         if [ "$ZED_VERSION" != "latest" ]; then
             echo "This fork publishes only the latest release; ignoring ZED_VERSION=$ZED_VERSION" >&2
         fi
-        echo "Downloading the latest unofficial Zed build for linux-$arch"
+        echo "Downloading the latest unofficial Kizra build for linux-$arch"
         # The GitHub REST API allows only 60 unauthenticated requests per hour
         # per IP, which breaks installs from shared or busy networks. The
         # releases Atom feed has no such limit, and its first entry is the
@@ -104,8 +104,8 @@ linux() {
             echo "Could not find the latest release of Michael-Obele/zed" >&2
             exit 1
         fi
-        asset_url="https://github.com/Michael-Obele/zed/releases/download/$release_tag/zed-linux-$arch.tar.gz"
-        curl "$asset_url" > "$temp/zed-linux-$arch.tar.gz"
+        asset_url="https://github.com/Michael-Obele/zed/releases/download/$release_tag/kizra-linux-$arch.tar.gz"
+        curl "$asset_url" > "$temp/kizra-linux-$arch.tar.gz"
     fi
 
     suffix=""
@@ -116,35 +116,35 @@ linux() {
     appid=""
     case "$channel" in
       stable)
-        appid="dev.zed.Zed"
+        appid="dev.kizra.Kizra"
         ;;
       nightly)
-        appid="dev.zed.Zed-Nightly"
+        appid="dev.kizra.Kizra-Nightly"
         ;;
       preview)
-        appid="dev.zed.Zed-Preview"
+        appid="dev.kizra.Kizra-Preview"
         ;;
       dev)
-        appid="dev.zed.Zed-Dev"
+        appid="dev.kizra.Kizra-Dev"
         ;;
       *)
         echo "Unknown release channel: ${channel}. Using stable app ID."
-        appid="dev.zed.Zed"
+        appid="dev.kizra.Kizra"
         ;;
     esac
 
     # Unpack
-    rm -rf "$HOME/.local/zed$suffix.app"
-    mkdir -p "$HOME/.local/zed$suffix.app"
-    tar -xzf "$temp/zed-linux-$arch.tar.gz" -C "$HOME/.local/"
+    rm -rf "$HOME/.local/kizra$suffix.app"
+    mkdir -p "$HOME/.local/kizra$suffix.app"
+    tar -xzf "$temp/kizra-linux-$arch.tar.gz" -C "$HOME/.local/"
 
-    zed_editor="$HOME/.local/zed$suffix.app/libexec/zed-editor"
+    zed_editor="$HOME/.local/kizra$suffix.app/libexec/kizra"
     if [ -f "$zed_editor" ] && command -v ldd >/dev/null 2>&1; then
         missing="$(ldd "$zed_editor" 2>/dev/null | sed -n 's/^[[:space:]]*\(.*\) => not found$/\1/p')"
         if [ -n "$missing" ]; then
-            echo "Warning: your system is missing libraries that Zed needs:"
+            echo "Warning: your system is missing libraries that Kizra needs:"
             echo "$missing" | sed 's/^/    /'
-            echo "Install them with your package manager, or Zed will fail to start."
+            echo "Install them with your package manager, or Kizra will fail to start."
         fi
     fi
 
@@ -152,24 +152,24 @@ linux() {
     mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications"
 
     # Link the binary
-    if [ -f "$HOME/.local/zed$suffix.app/bin/zed" ]; then
-        ln -sf "$HOME/.local/zed$suffix.app/bin/zed" "$HOME/.local/bin/zed"
+    if [ -f "$HOME/.local/kizra$suffix.app/bin/kizra" ]; then
+        ln -sf "$HOME/.local/kizra$suffix.app/bin/kizra" "$HOME/.local/bin/kizra"
     else
         # support for versions before 0.139.x.
-        ln -sf "$HOME/.local/zed$suffix.app/bin/cli" "$HOME/.local/bin/zed"
+        ln -sf "$HOME/.local/kizra$suffix.app/bin/cli" "$HOME/.local/bin/kizra"
     fi
 
     # Copy .desktop file
     desktop_file_path="$HOME/.local/share/applications/${appid}.desktop"
-    src_dir="$HOME/.local/zed$suffix.app/share/applications"
+    src_dir="$HOME/.local/kizra$suffix.app/share/applications"
     if [ -f "$src_dir/${appid}.desktop" ]; then
         cp "$src_dir/${appid}.desktop" "${desktop_file_path}"
     else
         # Fallback for older tarballs
-        cp "$src_dir/zed$suffix.desktop" "${desktop_file_path}"
+        cp "$src_dir/kizra$suffix.desktop" "${desktop_file_path}"
     fi
-    sed -i "s|Icon=zed|Icon=$HOME/.local/zed$suffix.app/share/icons/hicolor/512x512/apps/zed.png|g" "${desktop_file_path}"
-    sed -i "s|Exec=zed|Exec=$HOME/.local/zed$suffix.app/bin/zed|g" "${desktop_file_path}"
+    sed -i "s|Icon=zed|Icon=$HOME/.local/kizra$suffix.app/share/icons/hicolor/512x512/apps/zed.png|g" "${desktop_file_path}"
+    sed -i "s|Exec=kizra|Exec=$HOME/.local/kizra$suffix.app/bin/kizra|g" "${desktop_file_path}"
 }
 
 macos() {

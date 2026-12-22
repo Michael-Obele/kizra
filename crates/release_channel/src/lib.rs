@@ -44,10 +44,10 @@ pub static RELEASE_CHANNEL: LazyLock<ReleaseChannel> =
 #[cfg(target_os = "windows")]
 pub fn app_identifier() -> &'static str {
     match *RELEASE_CHANNEL {
-        ReleaseChannel::Dev => "Zed-Editor-Dev",
-        ReleaseChannel::Nightly => "Zed-Editor-Nightly",
-        ReleaseChannel::Preview => "Zed-Editor-Preview",
-        ReleaseChannel::Stable => "Zed-Editor-Stable",
+        ReleaseChannel::Dev => "Kizra-Editor-Dev",
+        ReleaseChannel::Nightly => "Kizra-Editor-Nightly",
+        ReleaseChannel::Preview => "Kizra-Editor-Preview",
+        ReleaseChannel::Stable => "Kizra-Editor-Stable",
     }
 }
 
@@ -205,10 +205,10 @@ impl ReleaseChannel {
     /// Returns the display name for this [`ReleaseChannel`].
     pub fn display_name(&self) -> &'static str {
         match self {
-            ReleaseChannel::Dev => "Zed Dev",
-            ReleaseChannel::Nightly => "Zed Nightly",
-            ReleaseChannel::Preview => "Zed Preview",
-            ReleaseChannel::Stable => "Zed",
+            ReleaseChannel::Dev => "Kizra Dev",
+            ReleaseChannel::Nightly => "Kizra Nightly",
+            ReleaseChannel::Preview => "Kizra Preview",
+            ReleaseChannel::Stable => "Kizra",
         }
     }
 
@@ -227,19 +227,19 @@ impl ReleaseChannel {
         if cfg!(target_os = "windows") {
             // Must match the AppUserModelID on the Windows installer's shortcuts.
             match self {
-                ReleaseChannel::Dev => "ZedIndustries.Zed.Dev",
-                ReleaseChannel::Nightly => "ZedIndustries.Zed.Nightly",
-                ReleaseChannel::Preview => "ZedIndustries.Zed.Preview",
-                ReleaseChannel::Stable => "ZedIndustries.Zed",
+                ReleaseChannel::Dev => "Kizra.Kizra.Dev",
+                ReleaseChannel::Nightly => "Kizra.Kizra.Nightly",
+                ReleaseChannel::Preview => "Kizra.Kizra.Preview",
+                ReleaseChannel::Stable => "Kizra.Kizra",
             }
         } else {
             // Used as the Wayland application ID and X11 WM_CLASS.
             // Must also match the macOS bundle identifier.
             match self {
-                ReleaseChannel::Dev => "dev.zed.Zed-Dev",
-                ReleaseChannel::Nightly => "dev.zed.Zed-Nightly",
-                ReleaseChannel::Preview => "dev.zed.Zed-Preview",
-                ReleaseChannel::Stable => "dev.zed.Zed",
+                ReleaseChannel::Dev => "dev.kizra.Kizra-Dev",
+                ReleaseChannel::Nightly => "dev.kizra.Kizra-Nightly",
+                ReleaseChannel::Preview => "dev.kizra.Kizra-Preview",
+                ReleaseChannel::Stable => "dev.kizra.Kizra",
             }
         }
     }

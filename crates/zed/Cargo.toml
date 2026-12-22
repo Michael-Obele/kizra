@@ -5,7 +5,7 @@ name = "zed"
 version = "1.32.0"
 publish.workspace = true
 license = "GPL-3.0-or-later"
-default-run = "zed-nightly"
+default-run = "kizra"
 
 [lints]
 workspace = true
@@ -55,10 +55,10 @@ visual-tests = [
 
 # Named to match `paths::APP_NAME`. `crates/zed/src/main.rs` asserts the two agree,
 # which is what keeps this fork's config and data out of an official Zed install.
-# The packaged layout is unchanged: `script/bundle-linux` copies this binary to
-# `libexec/zed-editor`.
+# The packaged layout: `script/bundle-linux` copies this binary to
+# `libexec/kizra`.
 [[bin]]
-name = "zed-nightly"
+name = "kizra"
 path = "src/main.rs"
 
 [[bin]]
@@ -292,39 +292,39 @@ repl = { workspace = true, features = ["test-support"] }
 
 [package.metadata.bundle-dev]
 icon = ["resources/app-icon-dev@2x.png", "resources/app-icon-dev.png"]
-identifier = "dev.zed.Zed-Dev"
-name = "Zed Dev"
+identifier = "dev.kizra.Kizra-Dev"
+name = "Kizra Dev"
 category = "Developer Tool"
 osx_minimum_system_version = "12.0"
 osx_info_plist_exts = ["resources/info/*"]
-osx_url_schemes = ["zed"]
+osx_url_schemes = ["kizra"]
 
 [package.metadata.bundle-nightly]
 icon = ["resources/app-icon-nightly@2x.png", "resources/app-icon-nightly.png"]
-identifier = "dev.zed.Zed-Nightly"
-name = "Zed Nightly"
+identifier = "dev.kizra.Kizra-Nightly"
+name = "Kizra Nightly"
 category = "Developer Tool"
 osx_minimum_system_version = "12.0"
 osx_info_plist_exts = ["resources/info/*"]
-osx_url_schemes = ["zed"]
+osx_url_schemes = ["kizra"]
 
 [package.metadata.bundle-preview]
 icon = ["resources/app-icon-preview@2x.png", "resources/app-icon-preview.png"]
-identifier = "dev.zed.Zed-Preview"
-name = "Zed Preview"
+identifier = "dev.kizra.Kizra-Preview"
+name = "Kizra Preview"
 category = "Developer Tool"
 osx_minimum_system_version = "12.0"
 osx_info_plist_exts = ["resources/info/*"]
-osx_url_schemes = ["zed"]
+osx_url_schemes = ["kizra"]
 
 [package.metadata.bundle-stable]
 icon = ["resources/app-icon@2x.png", "resources/app-icon.png"]
-identifier = "dev.zed.Zed"
-name = "Zed"
+identifier = "dev.kizra.Kizra"
+name = "Kizra"
 category = "Developer Tool"
 osx_minimum_system_version = "12.0"
 osx_info_plist_exts = ["resources/info/*"]
-osx_url_schemes = ["zed"]
+osx_url_schemes = ["kizra"]
 
 [package.metadata.cargo-shear]
 ignored = ["profiling", "tracing"]

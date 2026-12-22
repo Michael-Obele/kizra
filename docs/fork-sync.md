@@ -34,18 +34,20 @@ git diff --name-only --diff-filter=U   # conflicted files
 - **Fork-critical renames — NEVER take upstream wholesale (Oct 2026 outage):**
   upstream added a compile-time assert (`crates/zed/src/main.rs`) that
   `paths::APP_NAME_LOWERCASE` matches the binary name, and this fork renames
-  both to `zed-nightly`. Taking upstream's version of these files drops the
+  both to `kizra`. Taking upstream's version of these files drops the
   rename and fails both architectures after an hour of compiling (`E0080`).
   After resolving, these must hold (the `prepare` guard in `mcp-nightly.yml`
   checks them before any build starts):
   - `crates/zed/Cargo.toml`: keep upstream `version`, but re-apply
-    `[[bin]] name = "zed-nightly"` and `default-run = "zed-nightly"`.
-  - `script/bundle-linux`: take upstream, then re-apply `zed-nightly` paths
-    (`--bin zed-nightly` build flag, sentry/objcopy/ldd `release/zed-nightly`
+    `[[bin]] name = "kizra"` and `default-run = "kizra"`.
+  - `script/bundle-linux`: take upstream, then re-apply `kizra` paths
+    (`--bin kizra` build flag, sentry/objcopy/ldd `release/kizra`
     paths). Do NOT keep the old fork hunk blindly — upstream refactors this
     script often.
-  - `crates/paths/src/paths.rs` (`APP_NAME = "Zed-Nightly"`) and
-    `crates/cli/src/main.rs` (libexec lookup) usually auto-merge; verify.
+  - `crates/paths/src/paths.rs` (`APP_NAME = "Kizra"`),
+    `crates/cli/src/main.rs` (libexec lookup), and
+    `crates/auto_update/src/auto_update.rs` (`kizra{}.app` / `libexec/kizra`)
+    usually auto-merge; verify.
 - **MCP check before commit:**
   `ls .github/workflows/mcp-nightly.yml && grep -c -i mcp crates/agent_ui/src/mention_set.rs`
   Both must be non-empty. The MCP mention/completion code in

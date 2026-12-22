@@ -56,8 +56,8 @@ drifted far enough that it could no longer complete unattended.
   in `docs/fork-sync.md`:
   - `RELEASE_CHANNEL` stays `nightly`.
   - `crates/zed/Cargo.toml` takes upstream (`version = "1.31.0"`) and re-applies
-    `default-run = "zed-nightly"` and `[[bin]] name = "zed-nightly"`.
-  - `script/bundle-linux` takes upstream and re-applies the `zed-nightly` build
+    `default-run = "kizra"` and `[[bin]] name = "kizra"`.
+  - `script/bundle-linux` takes upstream and re-applies the `kizra` build
     flag and binary paths, keeping upstream's `remote-server` rename.
   - `.rules` is deleted in favour of upstream's `AGENTS.md`.
 - Fixed the first build failure after the merge: upstream moved
@@ -69,7 +69,7 @@ drifted far enough that it could no longer complete unattended.
 - Verified every marker the `prepare` job guards before pushing:
   `MentionUri::ContextServer`, the fork URLs in `auto_update.rs` and
   `install.sh`, the "unofficial" wording, `RELEASE_CHANNEL=nightly`,
-  `APP_NAME = "Zed-Nightly"`, the two `crates/zed/Cargo.toml` entries, and the
+  `APP_NAME = "Kizra"`, the two `crates/zed/Cargo.toml` entries, and the
   two `script/bundle-linux` patterns.
 
 ## How it is prevented from silently lagging again

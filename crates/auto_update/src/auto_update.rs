@@ -226,12 +226,12 @@ pub struct ReleaseAsset {
     pub url: String,
 }
 
-/// Picks the `zed-linux-{arch}.tar.gz` asset out of a GitHub release.
+/// Picks the `kizra-linux-{arch}.tar.gz` asset out of a GitHub release.
 fn release_asset_for_arch(
     release: &github_releases::GithubRelease,
     arch: &str,
 ) -> Result<ReleaseAsset> {
-    let asset_name = format!("zed-linux-{arch}.tar.gz");
+    let asset_name = format!("kizra-linux-{arch}.tar.gz");
     let asset = release
         .assets
         .iter()
@@ -1280,12 +1280,12 @@ async fn install_release_linux(
     } else {
         String::default()
     };
-    let app_folder_name = format!("zed{}.app", suffix);
+    let app_folder_name = format!("kizra{}.app", suffix);
 
     let from = extracted.join(&app_folder_name);
     let mut to = home_dir.join(".local");
 
-    let expected_suffix = format!("{}/libexec/zed-editor", app_folder_name);
+    let expected_suffix = format!("{}/libexec/kizra", app_folder_name);
 
     if let Some(prefix) = running_app_path
         .to_str()
@@ -2024,7 +2024,7 @@ mod tests {
     fn test_release_asset_for_arch_picks_the_matching_tarball() {
         let release = fake_github_release(
             "v1.22.0+nightly.0f1e2d3c4b5a69788796a5b4c3d2e1f009182736",
-            &["zed-linux-aarch64.tar.gz", "zed-linux-x86_64.tar.gz"],
+            &["kizra-linux-aarch64.tar.gz", "kizra-linux-x86_64.tar.gz"],
         );
 
         let asset = release_asset_for_arch(&release, "x86_64").unwrap();
@@ -2033,24 +2033,24 @@ mod tests {
             asset.version,
             "1.22.0+nightly.0f1e2d3c4b5a69788796a5b4c3d2e1f009182736"
         );
-        assert_eq!(asset.url, "https://example.test/zed-linux-x86_64.tar.gz");
+        assert_eq!(asset.url, "https://example.test/kizra-linux-x86_64.tar.gz");
     }
 
     #[test]
     fn test_release_asset_for_arch_errors_when_the_arch_is_missing() {
-        let release = fake_github_release("v1.22.0+nightly.abc", &["zed-linux-aarch64.tar.gz"]);
+        let release = fake_github_release("v1.22.0+nightly.abc", &["kizra-linux-aarch64.tar.gz"]);
 
         let error = release_asset_for_arch(&release, "x86_64").unwrap_err();
 
         assert!(
-            error.to_string().contains("zed-linux-x86_64.tar.gz"),
+            error.to_string().contains("kizra-linux-x86_64.tar.gz"),
             "unexpected error: {error}"
         );
     }
 
     #[test]
     fn test_release_asset_for_arch_keeps_tags_without_a_v_prefix() {
-        let release = fake_github_release("1.22.0", &["zed-linux-x86_64.tar.gz"]);
+        let release = fake_github_release("1.22.0", &["kizra-linux-x86_64.tar.gz"]);
 
         assert_eq!(
             release_asset_for_arch(&release, "x86_64").unwrap().version,

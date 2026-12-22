@@ -1,0 +1,16 @@
+# NOTICE
+
+Kizra is an unofficial fork of Zed, built from source published by Zed
+Industries, Inc. and contributors at https://github.com/zed-industries/zed.
+
+Kizra is not affiliated with, endorsed by, or connected to Zed Industries,
+Inc. "Zed" and the Zed logo are trademarks of Zed Industries, Inc.
+
+The source is licensed primarily under GPL-3.0-or-later, with Apache-2.0
+components where marked (see each crate's Cargo.toml and the generated
+licenses file). Because Kizra is distributed as a modified binary, the
+corresponding source for each release is this repository at the released
+commit, and the release page carries the source offer.
+
+Modifications from upstream are marked in the repository history and are
+summarised in the About window of the application.

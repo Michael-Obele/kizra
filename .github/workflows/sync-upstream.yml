@@ -120,7 +120,7 @@ jobs:
               "main carries fork commits, so this branch cannot fast-forward. Resolve conflicts per docs/fork-sync.md and merge:" \
               "" \
               "- Default: take the stable tag's changes." \
-              "- Re-assert crates/zed/RELEASE_CHANNEL (nightly) and the zed-nightly rename in crates/zed/Cargo.toml / script/bundle-linux." \
+              "- Re-assert crates/zed/RELEASE_CHANNEL (nightly) and the Kizra rename in crates/zed/Cargo.toml / script/bundle-linux." \
               "" \
               "mcp-nightly also merges this tag automatically; this PR is the manual fallback when that merge hits an unexpected conflict.")
             gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \

@@ -4,7 +4,7 @@
 > [!WARNING]
 > **This is an unofficial test build of Zed — not affiliated with, endorsed by, or connected
 > to Zed Industries, Inc.** "Zed" and the Zed logo are trademarks of Zed Industries, Inc.
-> It is a personal fork that adds fast `#` MCP-server mentions and `@mcp` context-server
+> It is a personal fork called Kizra that adds fast `#` MCP-server mentions and `@mcp` context-server
 > mentions ([PR #62906](https://github.com/zed-industries/zed/pull/62906)) to the Agent
 > Panel; the modification is also shown in the app's About window. Licensed GPL-3.0.
 
@@ -16,7 +16,7 @@
 curl -f https://raw.githubusercontent.com/Michael-Obele/zed/main/script/install.sh | sh
 ```
 
-Unpacks to `~/.local/zed-nightly.app` and installs `dev.zed.Zed-Nightly.desktop`, so it never
+Unpacks to `~/.local/kizra-nightly.app` and installs `dev.kizra.Kizra-Nightly.desktop`, so it never
 collides with an official Zed install. In-app updates are enabled and need `rsync` on your
 machine. Downloads and builds come from
 [this repo's releases](https://github.com/Michael-Obele/zed/releases).
