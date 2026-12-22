@@ -50,7 +50,7 @@ const NIGHTLY_POLL_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const REMOTE_SERVER_CACHE_LIMIT: usize = 5;
 
 /// The fork that publishes this build's releases.
-const RELEASES_REPO: &str = "Michael-Obele/zed";
+const RELEASES_REPO: &str = "Michael-Obele/kizra";
 
 /// How many times a network request is attempted before an update fails.
 const UPDATE_REQUEST_MAX_ATTEMPTS: usize = 3;

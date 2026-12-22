@@ -8,18 +8,18 @@
 > mentions ([PR #62906](https://github.com/zed-industries/zed/pull/62906)) to the Agent
 > Panel; the modification is also shown in the app's About window. Licensed GPL-3.0.
 
-[![mcp-nightly](https://github.com/Michael-Obele/zed/actions/workflows/mcp-nightly.yml/badge.svg)](https://github.com/Michael-Obele/zed/actions/workflows/mcp-nightly.yml)
+[![mcp-nightly](https://github.com/Michael-Obele/kizra/actions/workflows/mcp-nightly.yml/badge.svg)](https://github.com/Michael-Obele/kizra/actions/workflows/mcp-nightly.yml)
 
 ### Install (Linux, unofficial)
 
 ```sh
-curl -f https://raw.githubusercontent.com/Michael-Obele/zed/main/script/install.sh | sh
+curl -f https://raw.githubusercontent.com/Michael-Obele/kizra/main/script/install.sh | sh
 ```
 
 Unpacks to `~/.local/kizra-nightly.app` and installs `dev.kizra.Kizra-Nightly.desktop`, so it never
 collides with an official Zed install. In-app updates are enabled and need `rsync` on your
 machine. Downloads and builds come from
-[this repo's releases](https://github.com/Michael-Obele/zed/releases).
+[this repo's releases](https://github.com/Michael-Obele/kizra/releases).
 
 ---
 

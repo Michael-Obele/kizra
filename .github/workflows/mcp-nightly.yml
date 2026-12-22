@@ -41,7 +41,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
-  FORK_REPO: ${{ vars.FORK_REPO || 'Michael-Obele/zed' }}
+  FORK_REPO: ${{ vars.FORK_REPO || github.repository }}
   UPSTREAM_REPO: zed-industries/zed
   # The runner's root filesystem guarantees only ~14 GB, so Cargo's output goes on
   # the large scratch disk instead. `script/bundle-linux:49` honours this variable.
@@ -148,8 +148,8 @@ jobs:
         run: |
           set -euo pipefail
           grep -q "MentionUri::ContextServer" crates/acp_thread/src/mention.rs
-          grep -q "Michael-Obele/zed" crates/auto_update/src/auto_update.rs
-          grep -q "Michael-Obele/zed" script/install.sh
+          grep -q "Michael-Obele/kizra" crates/auto_update/src/auto_update.rs
+          grep -q "Michael-Obele/kizra" script/install.sh
           grep -qi "unofficial" crates/zed/src/zed.rs
           test "$(cat crates/zed/RELEASE_CHANNEL)" = "nightly"
           # The fork's own app name, which keeps its config and data out of an

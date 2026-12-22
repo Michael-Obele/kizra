@@ -5,7 +5,7 @@ set -eu
 # manually, instructions are at https://zed.dev/docs/linux.
 #
 # Linux: downloads this fork's unofficial test build from
-#     https://github.com/Michael-Obele/zed/releases
+#     https://github.com/Michael-Obele/kizra/releases
 #     (not affiliated with Zed Industries; see the README in that repo).
 # macOS: unchanged upstream behaviour — downloads official Zed from https://zed.dev/releases.
 
@@ -96,15 +96,15 @@ linux() {
         # newest release. The tag is used still URL-encoded (e.g. `%2B` for
         # `+`), which GitHub resolves in release download paths.
         release_tag="$(
-            curl "https://github.com/Michael-Obele/zed/releases.atom" \
+            curl "https://github.com/Michael-Obele/kizra/releases.atom" \
                 | grep -o 'releases/tag/[^"]*' \
                 | head -n 1 | cut -d '/' -f 3
         )"
         if [ -z "$release_tag" ]; then
-            echo "Could not find the latest release of Michael-Obele/zed" >&2
+            echo "Could not find the latest release of Michael-Obele/kizra" >&2
             exit 1
         fi
-        asset_url="https://github.com/Michael-Obele/zed/releases/download/$release_tag/kizra-linux-$arch.tar.gz"
+        asset_url="https://github.com/Michael-Obele/kizra/releases/download/$release_tag/kizra-linux-$arch.tar.gz"
         curl "$asset_url" > "$temp/kizra-linux-$arch.tar.gz"
     fi
 

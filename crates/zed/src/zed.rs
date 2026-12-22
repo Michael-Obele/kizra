@@ -1586,7 +1586,7 @@ fn open_about_window(cx: &mut App) {
             let message: SharedString =
                 format!("{release_channel_name} {version} {debug} — unofficial test build").into();
             let modification_notice: SharedString = format!(
-                "Modified from zed-industries/zed on {}. Source: github.com/Michael-Obele/zed",
+                "Modified from zed-industries/zed on {}. Source: github.com/Michael-Obele/kizra",
                 modification_date()
             )
             .into();
