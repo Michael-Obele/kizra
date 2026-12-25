@@ -9530,6 +9530,7 @@ dependencies = [
  "paths",
  "serde_json",
  "settings",
+ "ui",
 ]
 
 [[package]]

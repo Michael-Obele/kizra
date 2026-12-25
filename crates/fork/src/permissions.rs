@@ -1,16 +1,15 @@
 //! Permission presets built on upstream tool permission settings.
 
 use fs::Fs;
-use gpui::App;
+use gpui::{App, ReadGlobal};
 use settings::{SettingsStore, ToolPermissionMode};
 
 const FORK_CONFIG_FILE: &str = "kizra-fork.json";
 const PRESETS_ENABLED_KEY: &str = "permissions_presets_enabled";
 
-const FILE_OPERATION_TOOLS: [&str; 6] = [
+const AUTOPILOT_EDIT_TOOLS: [&str; 5] = [
     "edit_file",
     "write_file",
-    "delete_path",
     "copy_path",
     "move_path",
     "create_directory",
@@ -19,11 +18,11 @@ const FILE_OPERATION_TOOLS: [&str; 6] = [
 gpui::actions!(
     kizra_permissions,
     [
-        /// Ask before every unmatched tool call (upstream default permissions).
+        /// Ask before every unmatched tool call (pattern rules still apply).
         AskPermissions,
         /// Allow all tool calls without confirmation.
         AllowAllPermissions,
-        /// Allow file edits automatically; keep terminal commands on confirm.
+        /// Allow file edits automatically; deletions and terminal commands still prompt.
         AutopilotPermissions,
         /// Turn off Kizra permission presets.
         DisablePermissionPresets,
@@ -57,11 +56,36 @@ impl PermissionPreset {
     pub fn tool_modes(self) -> Vec<(&'static str, ToolPermissionMode)> {
         match self {
             Self::Ask | Self::AllowAll => Vec::new(),
-            Self::Autopilot => FILE_OPERATION_TOOLS
+            Self::Autopilot => AUTOPILOT_EDIT_TOOLS
                 .iter()
                 .map(|tool| (*tool, ToolPermissionMode::Allow))
                 .collect(),
         }
+    }
+}
+
+/// Returns the default to write for `tool_id`, or `None` to clear it.
+fn resolve_tool_default(
+    preset: PermissionPreset,
+    tool_id: &str,
+    current: Option<ToolPermissionMode>,
+) -> Option<ToolPermissionMode> {
+    let owned = AUTOPILOT_EDIT_TOOLS.contains(&tool_id);
+    match (preset, owned) {
+        // Ask undoes preset-set values but never an explicit Deny.
+        (PermissionPreset::Ask, true) => match current {
+            Some(ToolPermissionMode::Deny) => current,
+            _ => None,
+        },
+        (PermissionPreset::Autopilot, true) => {
+            // An explicit Deny stays a Deny; every other tool gets Allow.
+            if current == Some(ToolPermissionMode::Deny) {
+                current
+            } else {
+                Some(ToolPermissionMode::Allow)
+            }
+        }
+        _ => current,
     }
 }
 
@@ -78,20 +102,32 @@ pub fn apply_preset(preset: PermissionPreset, cx: &mut App) {
         return;
     }
 
-    let tool_modes = preset.tool_modes();
     let global_default = preset.global_default();
 
     SettingsStore::global(cx).update_settings_file(<dyn Fs>::global(cx), move |settings, _| {
         let agent = settings.agent.get_or_insert_default();
-        let permissions = agent.tool_permissions.get_or_insert_default();
-        permissions.default = Some(global_default);
-        // Presets replace earlier per-tool defaults so stale modes cannot leak
-        // across presets; regex pattern rules stay untouched.
-        for rules in permissions.tools.values_mut() {
-            rules.default = None;
+        {
+            let permissions = agent.tool_permissions.get_or_insert_default();
+            permissions.default = Some(global_default);
         }
-        for (tool_id, mode) in tool_modes {
-            agent.set_tool_default_permission(tool_id, mode);
+        for tool_id in AUTOPILOT_EDIT_TOOLS {
+            let current = agent
+                .tool_permissions
+                .as_ref()
+                .and_then(|permissions| permissions.tools.get(tool_id))
+                .and_then(|rules| rules.default);
+            match resolve_tool_default(preset, tool_id, current) {
+                Some(mode) => agent.set_tool_default_permission(tool_id, mode),
+                None => {
+                    if let Some(rules) = agent
+                        .tool_permissions
+                        .as_mut()
+                        .and_then(|permissions| permissions.tools.get_mut(tool_id))
+                    {
+                        rules.default = None;
+                    }
+                }
+            }
         }
     });
 }
@@ -100,8 +136,14 @@ fn config_file_path() -> std::path::PathBuf {
     paths::config_dir().join(FORK_CONFIG_FILE)
 }
 
-fn serialize_presets_enabled(enabled: bool) -> String {
-    format!(r#"{{"{PRESETS_ENABLED_KEY}": {enabled}}}"#)
+fn merge_presets_enabled(existing: &str, enabled: bool) -> Option<String> {
+    let mut object: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(existing).ok()?;
+    object.insert(
+        PRESETS_ENABLED_KEY.to_string(),
+        serde_json::Value::Bool(enabled),
+    );
+    serde_json::to_string_pretty(&object).ok()
 }
 
 fn parse_presets_enabled(contents: &str) -> bool {
@@ -109,14 +151,24 @@ fn parse_presets_enabled(contents: &str) -> bool {
         Ok(value) => value,
         Err(error) => {
             log::warn!("kizra-fork: invalid {FORK_CONFIG_FILE}: {error}");
-            return true;
+            return false;
         }
     };
-    match value
-        .get(PRESETS_ENABLED_KEY)
-        .and_then(serde_json::Value::as_bool)
-    {
-        Some(enabled) => enabled,
+    let object = match value.as_object() {
+        Some(object) => object,
+        None => {
+            log::warn!("kizra-fork: invalid {FORK_CONFIG_FILE}: expected a JSON object");
+            return false;
+        }
+    };
+    match object.get(PRESETS_ENABLED_KEY) {
+        Some(value) => match value.as_bool() {
+            Some(enabled) => enabled,
+            None => {
+                log::warn!("kizra-fork: invalid {FORK_CONFIG_FILE}: expected a boolean");
+                false
+            }
+        },
         None => true,
     }
 }
@@ -128,25 +180,59 @@ fn load_presets_enabled() -> bool {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
         Err(error) => {
             log::warn!("kizra-fork: failed to read {}: {error}", path.display());
-            true
+            false
         }
     }
 }
 
-fn save_presets_enabled(enabled: bool) {
+fn save_presets_enabled(enabled: bool) -> bool {
     let path = config_file_path();
     if let Err(error) = std::fs::create_dir_all(paths::config_dir()) {
         log::warn!("kizra-fork: failed to create config dir: {error}");
-        return;
+        return false;
     }
-    if let Err(error) = std::fs::write(&path, serialize_presets_enabled(enabled)) {
-        log::warn!("kizra-fork: failed to write {}: {error}", path.display());
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "{}".to_string(),
+        Err(error) => {
+            log::warn!("kizra-fork: failed to read {}: {error}", path.display());
+            return false;
+        }
+    };
+    let contents = match merge_presets_enabled(&existing, enabled) {
+        Some(contents) => contents,
+        None => {
+            log::warn!("kizra-fork: invalid {FORK_CONFIG_FILE}, replacing it");
+            match merge_presets_enabled("{}", enabled) {
+                Some(contents) => contents,
+                None => return false,
+            }
+        }
+    };
+    // Rename over the target so a crash mid-write cannot leave a truncated config.
+    let tmp_path = path.with_file_name(format!("{FORK_CONFIG_FILE}.tmp"));
+    if let Err(error) = std::fs::write(&tmp_path, contents) {
+        log::warn!(
+            "kizra-fork: failed to write {}: {error}",
+            tmp_path.display()
+        );
+        return false;
     }
+    if let Err(error) = std::fs::rename(&tmp_path, &path) {
+        log::warn!(
+            "kizra-fork: failed to rename {} to {}: {error}",
+            tmp_path.display(),
+            path.display()
+        );
+        return false;
+    }
+    true
 }
 
 fn set_presets_enabled(enabled: bool, cx: &mut App) {
-    save_presets_enabled(enabled);
-    cx.global_mut::<PresetsEnabled>().0 = enabled;
+    if save_presets_enabled(enabled) {
+        cx.global_mut::<PresetsEnabled>().0 = enabled;
+    }
 }
 
 pub fn init(cx: &mut App) {
@@ -163,7 +249,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_ask_preset_restores_upstream_defaults() {
+    fn test_ask_preset_restores_confirm_default() {
         assert_eq!(
             PermissionPreset::Ask.global_default(),
             ToolPermissionMode::Confirm
@@ -181,45 +267,136 @@ mod tests {
     }
 
     #[test]
-    fn test_autopilot_allows_file_operations_and_keeps_terminal_confirm() {
+    fn test_autopilot_allows_file_edits_and_keeps_deletions_and_terminal_confirm() {
         assert_eq!(
             PermissionPreset::Autopilot.global_default(),
             ToolPermissionMode::Confirm
         );
         let modes = PermissionPreset::Autopilot.tool_modes();
-        assert_eq!(modes.len(), FILE_OPERATION_TOOLS.len());
-        for tool in FILE_OPERATION_TOOLS {
+        assert_eq!(modes.len(), AUTOPILOT_EDIT_TOOLS.len());
+        for tool in AUTOPILOT_EDIT_TOOLS {
             assert!(
                 modes.contains(&(tool, ToolPermissionMode::Allow)),
                 "{tool} should be allowed by Autopilot"
             );
         }
-        assert!(
-            !modes.iter().any(|(tool, _)| *tool == "terminal"),
-            "terminal must inherit the global Confirm default"
-        );
-    }
-
-    #[test]
-    fn test_presets_enabled_flag_round_trip() {
-        assert_eq!(
-            serialize_presets_enabled(true),
-            r#"{"permissions_presets_enabled": true}"#
-        );
-        for enabled in [true, false] {
-            assert_eq!(
-                parse_presets_enabled(&serialize_presets_enabled(enabled)),
-                enabled
+        for tool in ["delete_path", "terminal"] {
+            assert!(
+                !modes.iter().any(|(id, _)| *id == tool),
+                "{tool} must inherit the global Confirm default"
             );
         }
     }
 
     #[test]
-    fn test_presets_enabled_defaults_on_for_missing_key_or_invalid_json() {
+    fn test_deny_on_untouched_tool_is_preserved_by_all_presets() {
+        for preset in [
+            PermissionPreset::Ask,
+            PermissionPreset::AllowAll,
+            PermissionPreset::Autopilot,
+        ] {
+            assert_eq!(
+                resolve_tool_default(preset, "terminal", Some(ToolPermissionMode::Deny)),
+                Some(ToolPermissionMode::Deny)
+            );
+        }
+    }
+
+    #[test]
+    fn test_ask_clears_owned_tools_only() {
+        for tool in AUTOPILOT_EDIT_TOOLS {
+            assert_eq!(
+                resolve_tool_default(PermissionPreset::Ask, tool, Some(ToolPermissionMode::Allow)),
+                None
+            );
+            assert_eq!(
+                resolve_tool_default(PermissionPreset::Ask, tool, Some(ToolPermissionMode::Deny)),
+                Some(ToolPermissionMode::Deny),
+                "Ask must not clear an explicit Deny on {tool}"
+            );
+        }
+        for current in [
+            None,
+            Some(ToolPermissionMode::Allow),
+            Some(ToolPermissionMode::Confirm),
+            Some(ToolPermissionMode::Deny),
+        ] {
+            assert_eq!(
+                resolve_tool_default(PermissionPreset::Ask, "terminal", current),
+                current
+            );
+        }
+    }
+
+    #[test]
+    fn test_autopilot_preserves_explicit_deny_on_owned_tool() {
+        for tool in AUTOPILOT_EDIT_TOOLS {
+            assert_eq!(
+                resolve_tool_default(
+                    PermissionPreset::Autopilot,
+                    tool,
+                    Some(ToolPermissionMode::Deny)
+                ),
+                Some(ToolPermissionMode::Deny)
+            );
+            for current in [
+                None,
+                Some(ToolPermissionMode::Allow),
+                Some(ToolPermissionMode::Confirm),
+            ] {
+                assert_eq!(
+                    resolve_tool_default(PermissionPreset::Autopilot, tool, current),
+                    Some(ToolPermissionMode::Allow)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_allow_all_leaves_per_tool_defaults_untouched() {
+        for tool in AUTOPILOT_EDIT_TOOLS
+            .iter()
+            .copied()
+            .chain(std::iter::once("terminal"))
+        {
+            for current in [
+                None,
+                Some(ToolPermissionMode::Allow),
+                Some(ToolPermissionMode::Confirm),
+                Some(ToolPermissionMode::Deny),
+            ] {
+                assert_eq!(
+                    resolve_tool_default(PermissionPreset::AllowAll, tool, current),
+                    current
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_merge_presets_enabled_preserves_other_keys() {
+        let merged = merge_presets_enabled(
+            r#"{"other": 42, "permissions_presets_enabled": true}"#,
+            false,
+        )
+        .expect("valid JSON merges");
+        let value: serde_json::Value = serde_json::from_str(&merged).expect("merged JSON");
+        assert_eq!(value["other"], 42);
+        assert_eq!(value[PRESETS_ENABLED_KEY], false);
+        assert!(merge_presets_enabled("not json", false).is_none());
+    }
+
+    #[test]
+    fn test_presets_enabled_defaults_on_for_missing_key_and_fails_closed_on_invalid_json() {
         assert!(parse_presets_enabled("{}"));
-        assert!(parse_presets_enabled("not json"));
-        assert!(parse_presets_enabled(
+        assert!(!parse_presets_enabled("not json"));
+        assert!(!parse_presets_enabled("[]"));
+        assert!(!parse_presets_enabled(
             r#"{"permissions_presets_enabled": "false"}"#
         ));
+        for enabled in [true, false] {
+            let contents = merge_presets_enabled("{}", enabled).expect("valid JSON");
+            assert_eq!(parse_presets_enabled(&contents), enabled);
+        }
     }
 }

@@ -4,7 +4,10 @@
 //! `fork/fork.toml` lists those seams and `script/fork-check` enforces the list
 //! in CI, so an upstream sync cannot quietly grow the fork's patch surface.
 
+pub mod about;
 pub mod permissions;
+
+pub use about::about_close_button;
 
 use gpui::App;
 

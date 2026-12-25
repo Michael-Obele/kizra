@@ -90,7 +90,7 @@ use std::{
 use terminal_view::terminal_panel::{self, TerminalPanel};
 use theme::{ActiveTheme, SystemAppearance, ThemeRegistry};
 use theme_settings::{ThemeSettings, load_user_theme};
-use ui::{Navigable, NavigableEntry, PopoverMenuHandle, TintColor, Tooltip, prelude::*};
+use ui::{Navigable, NavigableEntry, PopoverMenuHandle, TintColor, prelude::*};
 use util::markdown::MarkdownString;
 use util::rel_path::RelPath;
 use util::{ResultExt, asset_str, maybe};
@@ -1559,6 +1559,7 @@ fn open_about_window(cx: &mut App) {
         focus_handle: FocusHandle,
         ok_entry: NavigableEntry,
         copy_entry: NavigableEntry,
+        close_entry: NavigableEntry,
         app_icon: Arc<Image>,
         message: SharedString,
         commit: Option<SharedString>,
@@ -1603,6 +1604,7 @@ fn open_about_window(cx: &mut App) {
                 focus_handle: cx.focus_handle(),
                 ok_entry: NavigableEntry::focusable(cx),
                 copy_entry: NavigableEntry::focusable(cx),
+                close_entry: NavigableEntry::focusable(cx),
                 app_icon: about_window_icon(release_channel),
                 message,
                 commit,
@@ -1658,15 +1660,15 @@ fn open_about_window(cx: &mut App) {
                     .justify_between()
                     // Linux floating windows lack a visible close affordance; Esc remains bound below.
                     .child(
-                        div().absolute().top_2().right_2().child(
-                            IconButton::new("close_about", IconName::Close)
-                                .icon_size(IconSize::Small)
-                                .aria_label("Close")
-                                .tooltip(Tooltip::text("Close"))
-                                .on_click(|_, window, _cx| {
-                                    window.remove_window();
-                                }),
-                        ),
+                        div()
+                            .absolute()
+                            .top_2()
+                            .right_2()
+                            .track_focus(&self.close_entry.focus_handle)
+                            .on_action(cx.listener(|_, _: &menu::Confirm, window, _cx| {
+                                window.remove_window();
+                            }))
+                            .child(kizra_fork::about_close_button()),
                     )
                     .child(
                         v_flex()
@@ -1747,6 +1749,7 @@ fn open_about_window(cx: &mut App) {
             )
             .entry(self.ok_entry.clone())
             .entry(self.copy_entry.clone())
+            .entry(self.close_entry.clone())
         }
     }
 
