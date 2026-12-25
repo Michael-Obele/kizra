@@ -16,9 +16,19 @@ name: mcp-nightly
 # *dev* branch: merging one would pull unreleased upstream code into a build that is
 # meant to track the stable tag, and it conflicts with `main` on every sync.
 on:
+  # Every push to main builds. The sync job's own PAT push re-triggers this
+  # workflow, but that run no-ops: prepare sees the release for the merged
+  # SHA already exists and skips the build.
+  push:
+    branches:
+      - main
   schedule:
-    # Daily, off the hour to avoid GitHub's cron congestion.
-    - cron: "10 7 * * *"
+    # Upstream releases cannot trigger this repo directly, so poll for the
+    # latest stable tag every 6 hours, off the hour to avoid GitHub's cron
+    # congestion. No-op polls end after sync+prepare: sync skips the merge
+    # when main already contains the tag, and prepare skips the build when
+    # the release for HEAD already exists.
+    - cron: "10 */6 * * *"
   workflow_dispatch:
     inputs:
       skip-sync:
