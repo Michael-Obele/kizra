@@ -2006,6 +2006,7 @@ mod tests {
     fn fake_github_release(tag: &str, asset_names: &[&str]) -> github_releases::GithubRelease {
         github_releases::GithubRelease {
             tag_name: tag.to_string(),
+            published_at: None,
             pre_release: true,
             assets: asset_names
                 .iter()

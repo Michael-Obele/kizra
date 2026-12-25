@@ -16,6 +16,7 @@ pub struct GitHubLspBinaryVersion {
 #[derive(Deserialize, Debug)]
 pub struct GithubRelease {
     pub tag_name: String,
+    pub published_at: Option<String>,
     #[serde(rename = "prerelease")]
     pub pre_release: bool,
     pub assets: Vec<GithubReleaseAsset>,
@@ -44,6 +45,23 @@ where
         digest.replace_range(..PREFIX.len(), "");
     }
     Ok(digest)
+}
+
+fn select_latest_release(
+    releases: Vec<GithubRelease>,
+    require_assets: bool,
+    pre_release: bool,
+) -> Option<GithubRelease> {
+    releases
+        .into_iter()
+        .filter(|release| !require_assets || !release.assets.is_empty())
+        .filter(|release| release.pre_release == pre_release)
+        // The list endpoint does not reliably return releases newest-first:
+        // this fork's list led with an older prerelease for hours after a
+        // newer one published, so trusting list position picks stale
+        // builds. Compare published timestamps instead; ISO 8601 strings
+        // sort lexicographically, and drafts (None) sort oldest.
+        .max_by(|a, b| a.published_at.cmp(&b.published_at))
 }
 
 pub async fn latest_github_release(
@@ -85,11 +103,7 @@ pub async fn latest_github_release(
         }
     };
 
-    releases
-        .into_iter()
-        .filter(|release| !require_assets || !release.assets.is_empty())
-        .find(|release| release.pre_release == pre_release)
-        .context("finding a prerelease")
+    select_latest_release(releases, require_assets, pre_release).context("finding a prerelease")
 }
 
 pub async fn get_release_by_tag_name(
@@ -193,8 +207,8 @@ pub fn build_asset_url(repo_name_with_owner: &str, tag: &str, kind: AssetKind) -
 #[cfg(test)]
 mod tests {
     use super::{
-        AssetKind, GITHUB_RELEASE_REQUEST_TIMEOUT, GithubReleaseAsset, build_asset_url,
-        github_api_request,
+        AssetKind, GITHUB_RELEASE_REQUEST_TIMEOUT, GithubRelease, GithubReleaseAsset,
+        build_asset_url, github_api_request, select_latest_release,
     };
     use http_client::RequestTimeout;
 
@@ -230,6 +244,46 @@ mod tests {
             request.extensions().get::<RequestTimeout>(),
             Some(&RequestTimeout(GITHUB_RELEASE_REQUEST_TIMEOUT))
         );
+    }
+
+    #[test]
+    fn select_latest_release_picks_newest_published_at_regardless_of_list_order() {
+        fn release(
+            tag: &str,
+            published_at: &str,
+            pre_release: bool,
+            asset_count: usize,
+        ) -> GithubRelease {
+            GithubRelease {
+                tag_name: tag.to_string(),
+                published_at: Some(published_at.to_string()),
+                pre_release,
+                assets: (0..asset_count)
+                    .map(|i| GithubReleaseAsset {
+                        name: format!("asset-{i}"),
+                        browser_download_url: "https://example.test/asset".to_string(),
+                        digest: None,
+                    })
+                    .collect(),
+                tarball_url: String::new(),
+                zipball_url: String::new(),
+            }
+        }
+
+        let releases = vec![
+            release("v1.33.0+nightly.f1d847", "2026-12-25T13:26:19Z", true, 1),
+            release("v1.33.0+nightly.a4bc1c", "2026-12-25T17:22:50Z", true, 1),
+            release(
+                "v2.0.0+nightly.newer-no-assets",
+                "2026-12-25T18:00:00Z",
+                true,
+                0,
+            ),
+            release("v9.9.9", "2026-12-25T19:00:00Z", false, 1),
+        ];
+
+        let selected = select_latest_release(releases, true, true).expect("a release");
+        assert_eq!(selected.tag_name, "v1.33.0+nightly.a4bc1c");
     }
 
     #[test]

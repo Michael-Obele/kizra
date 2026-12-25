@@ -92,13 +92,15 @@ linux() {
         echo "Downloading the latest unofficial Kizra build for linux-$arch"
         # The GitHub REST API allows only 60 unauthenticated requests per hour
         # per IP, which breaks installs from shared or busy networks. The
-        # releases Atom feed has no such limit, and its first entry is the
-        # newest release. The tag is used still URL-encoded (e.g. `%2B` for
-        # `+`), which GitHub resolves in release download paths.
+        # releases Atom feed has no such limit. Its entry order is not
+        # chronological (observed 2026-12-25: an older release led the feed
+        # for hours), so pick the entry with the latest <updated> timestamp
+        # instead of the first one. The tag is used still URL-encoded (e.g.
+        # `%2B` for `+`), which GitHub resolves in release download paths.
         release_tag="$(
             curl "https://github.com/Michael-Obele/kizra/releases.atom" \
-                | grep -o 'releases/tag/[^"]*' \
-                | head -n 1 | cut -d '/' -f 3
+                | awk '/<updated>/{u=$0} /releases\/tag\//{match($0,/releases\/tag\/[^"]*/); t=substr($0,RSTART,RLENGTH); x=u; sub(/.*<updated>/,"",x); sub(/<\/updated>.*/,"",x); print x, t}' \
+                | sort -r | head -n 1 | cut -d '/' -f 3
         )"
         if [ -z "$release_tag" ]; then
             echo "Could not find the latest release of Michael-Obele/kizra" >&2

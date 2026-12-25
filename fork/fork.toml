@@ -28,7 +28,7 @@ upstream = "zed-industries/zed"
 "crates/agent_ui/Cargo.toml" = { owner = "deps", max_lines = 1, reason = "Workspace wiring for the fork-owned permissions button in the composer toolbar." }
 "crates/zed/Cargo.toml" = { owner = "deps", max_lines = 17, reason = "Workspace wiring for fork-owned code and the lockfile." }
 "crates/auto_update/src/auto_update.rs" = { owner = "update", max_lines = 122, reason = "Updater repo, assets, install layout and retry handling." }
-"crates/github_releases/src/releases.rs" = { owner = "update", max_lines = 26, reason = "Updater repo, assets, install layout and retry handling." }
+"crates/github_releases/src/releases.rs" = { owner = "update", max_lines = 60, reason = "Updater repo, assets, install layout, retry handling, and newest-release selection by published_at." }
 "crates/title_bar/src/update_version.rs" = { owner = "update", max_lines = 3, reason = "Updater repo, assets, install layout and retry handling." }
 "crates/agent_ui/src/agent_configuration/configure_context_server_modal.rs" = { owner = "ui", max_lines = 1, reason = "Product-name strings renamed to Kizra." }
 "crates/agent_ui/src/agent_panel.rs" = { owner = "ui", max_lines = 1, reason = "Product-name strings renamed to Kizra." }
