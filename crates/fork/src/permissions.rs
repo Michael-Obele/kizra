@@ -176,7 +176,7 @@ pub fn permissions_button(cx: &App) -> impl IntoElement {
     let owned_allows = AUTOPILOT_EDIT_TOOLS
         .iter()
         .filter(|tool| {
-            permissions.tools.get(*tool).and_then(|rules| rules.default)
+            permissions.tools.get(**tool).and_then(|rules| rules.default)
                 == Some(ToolPermissionMode::Allow)
         })
         .count();
