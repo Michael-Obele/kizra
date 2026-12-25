@@ -39,6 +39,8 @@ pub enum PermissionPreset {
     Ask,
     AllowAll,
     Autopilot,
+    /// Settings do not match any one-click preset (e.g. an explicit Deny).
+    Custom,
 }
 
 struct PresetsEnabled(bool);
@@ -49,7 +51,7 @@ impl PermissionPreset {
     /// Global default applied when no per-tool or pattern rule matches.
     pub fn global_default(self) -> ToolPermissionMode {
         match self {
-            Self::Ask | Self::Autopilot => ToolPermissionMode::Confirm,
+            Self::Ask | Self::Autopilot | Self::Custom => ToolPermissionMode::Confirm,
             Self::AllowAll => ToolPermissionMode::Allow,
         }
     }
@@ -57,7 +59,7 @@ impl PermissionPreset {
     /// Per-tool default overrides for this preset.
     pub fn tool_modes(self) -> Vec<(&'static str, ToolPermissionMode)> {
         match self {
-            Self::Ask | Self::AllowAll => Vec::new(),
+            Self::Ask | Self::AllowAll | Self::Custom => Vec::new(),
             Self::Autopilot => AUTOPILOT_EDIT_TOOLS
                 .iter()
                 .map(|tool| (*tool, ToolPermissionMode::Allow))
@@ -72,6 +74,9 @@ pub fn current_preset(
     owned_allows: usize,
     owned_total: usize,
 ) -> PermissionPreset {
+    if global == ToolPermissionMode::Deny {
+        return PermissionPreset::Custom;
+    }
     if global == ToolPermissionMode::Allow {
         return PermissionPreset::AllowAll;
     }
@@ -87,6 +92,7 @@ pub fn preset_label(preset: PermissionPreset) -> &'static str {
         PermissionPreset::Ask => "Default permissions",
         PermissionPreset::AllowAll => "Allow all",
         PermissionPreset::Autopilot => "Autopilot",
+        PermissionPreset::Custom => "Custom permissions",
     }
 }
 
@@ -134,7 +140,13 @@ pub fn apply_preset(preset: PermissionPreset, cx: &mut App) {
         let agent = settings.agent.get_or_insert_default();
         {
             let permissions = agent.tool_permissions.get_or_insert_default();
-            permissions.default = Some(global_default);
+            // An explicit global Deny is only replaced by the preset whose
+            // whole point is allowing everything; Ask/Autopilot keep it.
+            let keep_deny = preset != PermissionPreset::AllowAll
+                && permissions.default == Some(ToolPermissionMode::Deny);
+            if !keep_deny {
+                permissions.default = Some(global_default);
+            }
         }
         for tool_id in AUTOPILOT_EDIT_TOOLS {
             let current = agent
@@ -195,23 +207,26 @@ pub fn permissions_button(cx: &App) -> impl IntoElement {
         .offset(gpui::point(px(0.), px(-2.)))
         .menu(move |window, cx| {
             Some(ContextMenu::build(window, cx, |menu, _, _| {
-                let mut menu = menu.toggleable_entry(
+                let mut menu = menu.toggleable_entry_disabled_when(
                     "Default permissions",
                     enabled && preset == PermissionPreset::Ask,
+                    !enabled,
                     IconPosition::End,
                     Some(Box::new(AskPermissions)),
                     |window, cx| window.dispatch_action(AskPermissions.boxed_clone(), cx),
                 );
-                menu = menu.toggleable_entry(
+                menu = menu.toggleable_entry_disabled_when(
                     "Allow all",
                     enabled && preset == PermissionPreset::AllowAll,
+                    !enabled,
                     IconPosition::End,
                     Some(Box::new(AllowAllPermissions)),
                     |window, cx| window.dispatch_action(AllowAllPermissions.boxed_clone(), cx),
                 );
-                menu = menu.toggleable_entry(
+                menu = menu.toggleable_entry_disabled_when(
                     "Autopilot (Preview)",
                     enabled && preset == PermissionPreset::Autopilot,
+                    !enabled,
                     IconPosition::End,
                     Some(Box::new(AutopilotPermissions)),
                     |window, cx| window.dispatch_action(AutopilotPermissions.boxed_clone(), cx),
@@ -347,6 +362,7 @@ fn save_presets_enabled(enabled: bool) -> bool {
 fn set_presets_enabled(enabled: bool, cx: &mut App) {
     if save_presets_enabled(enabled) {
         cx.global_mut::<PresetsEnabled>().0 = enabled;
+        cx.refresh_windows();
     }
 }
 
@@ -377,6 +393,17 @@ mod tests {
     }
 
     #[test]
+    fn test_current_preset_global_deny_is_custom() {
+        let total = AUTOPILOT_EDIT_TOOLS.len();
+        assert_eq!(
+            current_preset(ToolPermissionMode::Deny, total, total),
+            PermissionPreset::Custom
+        );
+        assert_eq!(
+            current_preset(ToolPermissionMode::Deny, 0, total),
+            PermissionPreset::Custom
+        );
+    }
     fn test_current_preset_all_owned_allows_is_autopilot() {
         let total = AUTOPILOT_EDIT_TOOLS.len();
         assert_eq!(
