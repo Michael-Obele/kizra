@@ -205,6 +205,7 @@ jobs:
     env:
       CC: clang
       CXX: clang++
+      CARGO_INCREMENTAL: "0"
       ZED_COMMIT_SHA: ${{ needs.prepare.outputs.sha }}
       ZED_BUILD_DATE: ${{ needs.prepare.outputs.date }}
     steps:
@@ -248,6 +249,20 @@ jobs:
         with:
           key: ${{ matrix.arch }}
           cache-targets: false
+
+      # Compiled crates go to this fork's own R2 bucket: upstream's
+      # sccache-zed bucket and its R2_* secrets are not available here.
+      # Until the R2_* repository secrets exist, script/setup-sccache
+      # installs the binary but skips configuration, so the build below
+      # runs exactly as it did before this step existed.
+      - name: Set up sccache (Cloudflare R2)
+        run: ./script/setup-sccache
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          SCCACHE_BUCKET: kizra-sccache
+          SCCACHE_KEY_PREFIX: sccache/${{ matrix.arch }}/
 
       # webrtc-sys downloads a prebuilt archive from its build script. A single
       # 504 from the asset CDN kills the aarch64 build ~45 minutes in, so fetch it
@@ -303,6 +318,9 @@ jobs:
 
       - name: Build the Linux bundle
         run: script/bundle-linux
+
+      - name: Show sccache stats
+        run: sccache --show-stats || true
 
       - name: Upload the tarball
         uses: actions/upload-artifact@v4

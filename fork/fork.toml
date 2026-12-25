@@ -65,7 +65,7 @@ upstream = "zed-industries/zed"
 "script/install.sh" = { owner = "packaging", max_lines = 26, reason = "Packaging paths, app ids and artifact names." }
 "script/snap-build" = { owner = "packaging", max_lines = 7, reason = "Packaging paths, app ids and artifact names." }
 "script/uninstall.sh" = { owner = "packaging", max_lines = 15, reason = "Packaging paths, app ids and artifact names." }
-".github/workflows/mcp-nightly.yml" = { owner = "ci", max_lines = 16, reason = "Fork repo slug, build guards and artifact names." }
+".github/workflows/mcp-nightly.yml" = { owner = "ci", max_lines = 34, reason = "Fork repo slug, build guards, artifact names, and sccache/R2 cache wiring." }
 ".github/workflows/sync-upstream.yml" = { owner = "ci", max_lines = 1, reason = "Fork repo slug, build guards and artifact names." }
 "AGENTS.md" = { owner = "docs", max_lines = 11, reason = "Fork injection rules." }
 "README.md" = { owner = "docs", max_lines = 2, reason = "Fork documentation and sync policy." }
