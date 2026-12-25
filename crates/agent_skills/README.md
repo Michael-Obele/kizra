@@ -132,15 +132,15 @@ Skills with `disable-model-invocation: true` are excluded from the catalog entir
 
 If the model invokes the `skill` tool with a `name` that matches a hidden skill, the tool returns a "not found" error whose "Available skills" listing excludes the hidden skill. So even if the model hallucinates the right name, it can't extract the description from an error message.
 
-### Fixed 50KB total budget
+### Fixed 200KB total budget
 
-The sum of every skill's `name + description` (across the whole catalog, both global and project-local) is capped at 50KB. Skills that don't fit are dropped from the catalog with a warning, in iteration order — the model still sees as many skills as fit, plus a load error that surfaces in the UI for any that didn't.
+The sum of every skill's `name + description` (across the whole catalog, both global and project-local) is capped at 200KB. Skills that don't fit are dropped from the catalog with a warning, in iteration order — the model still sees as many skills as fit, plus a load error that surfaces in the UI for any that didn't.
 
 We could express this as a fraction of the model's context window instead, which would scale with newer models. We don't, and won't. The reasoning:
 
 1. Authors need a single, predictable answer to "is my skill going to load?" A fixed cap means the same `SKILL.md` either loads or doesn't — the same way, every time, on every model. Tying it to the model's context size means the answer changes when the user picks a different model, which would make skill authoring needlessly opaque.
 2. Authors should treat the catalog as a budget they're sharing with everyone else's skills, and design accordingly: short, keyword-front-loaded descriptions. A fixed cap nudges them in that direction. A model-relative cap encourages "why not write a paragraph, the budget is huge."
-3. 50KB is enough for hundreds of well-written skill descriptions. If a real user runs into the cap by writing too many skills with too many words, the right answer is shorter descriptions, not a bigger budget.
+3. 200KB is enough for hundreds of well-written skill descriptions. If a real user runs into the cap by writing too many skills with too many words, the right answer is shorter descriptions, not a bigger budget.
 
 This is a permanent decision, not a tentative starting point. If someone proposes "let's just bump the cap" or "let's make it dynamic," the answer is no — push back on whoever wrote the catalog-overflowing descriptions instead.
 
@@ -270,7 +270,7 @@ A few things that are common in other tools, that we deliberately deferred:
 - `skill.rs` — types, frontmatter parsing, discovery, override merge.
 - `crates/agent/src/tools/skill_tool.rs` — the `skill` tool, the `<skill_content>` renderer, XML escape helper.
 - `crates/agent/src/agent.rs` — slash command registration (`build_available_commands_for_project`), slash command activation (`send_skill_invocation`), live reload (`watch_global_skills_directory` and `maintain_project_context`).
-- `crates/agent/src/agent.rs::select_catalog_skills` — where `disable-model-invocation` filtering and the 50KB catalog budget are enforced.
+- `crates/agent/src/agent.rs::select_catalog_skills` — where `disable-model-invocation` filtering and the 200KB catalog budget are enforced.
 - `crates/prompt_store/src/prompts.rs` — `ProjectContext` (the type the system prompt is rendered against; receives the catalog from `select_catalog_skills`).
 - `crates/agent/src/templates/system_prompt.hbs` — catalog rendering in the system prompt.
 - `crates/agent/src/tools/tool_permissions.rs` — sensitive-path classification for skill files (`SensitiveSettingsKind::AgentSkills`) and the global-skills fast path used by `read_file` and `list_directory`.

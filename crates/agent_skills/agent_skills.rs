@@ -38,8 +38,8 @@ const SKILL_IO_CONCURRENCY: usize = 16;
 /// Maximum size for a single SKILL.md file (100KB)
 pub const MAX_SKILL_FILE_SIZE: usize = 100 * 1024;
 
-/// Maximum total size for skill descriptions in system prompt (50KB)
-pub const MAX_SKILL_DESCRIPTIONS_SIZE: usize = 50 * 1024;
+/// Maximum total size for skill descriptions in system prompt (200KB)
+pub const MAX_SKILL_DESCRIPTIONS_SIZE: usize = 200 * 1024;
 
 /// The name of the skill definition file
 pub const SKILL_FILE_NAME: &str = "SKILL.md";

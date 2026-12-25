@@ -23,8 +23,9 @@ upstream = "zed-industries/zed"
 "crates/zed/src/zed/open_listener.rs" = { owner = "identity", max_lines = 8, reason = "Fork identity, app-id, socket and scheme strings." }
 "crates/zed/src/zed/open_url_modal.rs" = { owner = "identity", max_lines = 1, reason = "Fork identity, app-id, socket and scheme strings." }
 "crates/zed/src/zed/windows_only_instance.rs" = { owner = "identity", max_lines = 1, reason = "Fork identity, app-id, socket and scheme strings." }
-"Cargo.lock" = { owner = "deps", max_lines = 13, reason = "Workspace wiring for fork-owned code and the lockfile, including permissions presets dependencies." }
+"Cargo.lock" = { owner = "deps", max_lines = 16, reason = "Workspace wiring for fork-owned code and the lockfile, including permissions presets dependencies." }
 "Cargo.toml" = { owner = "deps", max_lines = 2, reason = "Workspace wiring for fork-owned code and the lockfile." }
+"crates/agent_ui/Cargo.toml" = { owner = "deps", max_lines = 1, reason = "Workspace wiring for the fork-owned permissions button in the composer toolbar." }
 "crates/zed/Cargo.toml" = { owner = "deps", max_lines = 17, reason = "Workspace wiring for fork-owned code and the lockfile." }
 "crates/auto_update/src/auto_update.rs" = { owner = "update", max_lines = 122, reason = "Updater repo, assets, install layout and retry handling." }
 "crates/github_releases/src/releases.rs" = { owner = "update", max_lines = 26, reason = "Updater repo, assets, install layout and retry handling." }
@@ -33,7 +34,7 @@ upstream = "zed-industries/zed"
 "crates/agent_ui/src/agent_panel.rs" = { owner = "ui", max_lines = 1, reason = "Product-name strings renamed to Kizra." }
 "crates/agent_ui/src/agent_ui.rs" = { owner = "ui", max_lines = 1, reason = "Product-name strings renamed to Kizra." }
 "crates/agent_ui/src/conversation_view.rs" = { owner = "ui", max_lines = 3, reason = "Product-facing Kizra strings." }
-"crates/agent_ui/src/conversation_view/thread_view.rs" = { owner = "ui", max_lines = 4, reason = "Product-name strings renamed to Kizra." }
+"crates/agent_ui/src/conversation_view/thread_view.rs" = { owner = "ui", max_lines = 5, reason = "Product-name strings renamed to Kizra; permissions preset button in composer toolbar (button lives in kizra_fork)." }
 "crates/agent_ui/src/thread_import.rs" = { owner = "ui", max_lines = 1, reason = "Product-name strings renamed to Kizra." }
 "crates/agent_ui/src/thread_metadata_store.rs" = { owner = "ui", max_lines = 2, reason = "Product-name strings renamed to Kizra." }
 "crates/agent_ui/src/thread_worktree_archive.rs" = { owner = "ui", max_lines = 4, reason = "Product-name strings renamed to Kizra." }
@@ -46,7 +47,12 @@ upstream = "zed-industries/zed"
 "crates/settings_ui/src/pages/tool_permissions_setup.rs" = { owner = "ui", max_lines = 1, reason = "Product-name strings renamed to Kizra." }
 "crates/settings_ui/src/settings_ui.rs" = { owner = "ui", max_lines = 1, reason = "Product-name strings renamed to Kizra." }
 "crates/title_bar/src/collab.rs" = { owner = "ui", max_lines = 1, reason = "Product-name strings renamed to Kizra." }
+"crates/icons/src/icons.rs" = { owner = "ui", max_lines = 1, reason = "Shield icon variant for the permissions button." }
 "crates/agent_ui/src/system_notifications.rs" = { owner = "ui", max_lines = 1, reason = "Product-facing Kizra strings." }
+"crates/agent_skills/agent_skills.rs" = { owner = "skills", max_lines = 2, reason = "Raise skill catalog budget from 50KB to 200KB so installed skills stop being dropped." }
+"crates/agent/src/agent.rs" = { owner = "skills", max_lines = 4, reason = "Catalog budget test expectations follow the 200KB constant." }
+"docs/src/ai/skills.md" = { owner = "skills", max_lines = 2, reason = "Document the 200KB skill catalog budget." }
+"crates/agent_skills/README.md" = { owner = "skills", max_lines = 4, reason = "Document the 200KB skill catalog budget." }
 "crates/onboarding/src/onboarding.rs" = { owner = "ui", max_lines = 1, reason = "Product-facing Kizra strings." }
 "crates/title_bar/src/title_bar.rs" = { owner = "ui", max_lines = 3, reason = "Product-facing Kizra strings." }
 "crates/util/src/util.rs" = { owner = "ui", max_lines = 3, reason = "Product-facing Kizra strings." }

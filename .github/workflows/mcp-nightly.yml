@@ -2,7 +2,7 @@ name: mcp-nightly
 
 # This fork's build pipeline. `main` is the build branch: it tracks the latest
 # upstream stable release, a marker guard proves the fork's patches survived the
-# merge, and then both Linux architectures are built and published as a
+# merge, and then the Linux x86_64 build is published as a
 # prerelease that the app's own updater reads. `Sync upstream` opens a manual
 # fallback PR when the automatic merge below hits an unexpected conflict.
 #
@@ -188,7 +188,7 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "date=$date" >> "$GITHUB_OUTPUT"
-          echo 'matrix={"include":[{"runner":"ubuntu-24.04","arch":"x86_64"},{"runner":"ubuntu-24.04-arm","arch":"aarch64"}]}' >> "$GITHUB_OUTPUT"
+          echo 'matrix={"include":[{"runner":"ubuntu-24.04","arch":"x86_64"}]}' >> "$GITHUB_OUTPUT"
           # The nightly update check compares the tag's last build-metadata segment with
           # the commit baked into the binary, so the tag carries the full sha, not a short
           # one — a short sha would never match and every launch would re-download.

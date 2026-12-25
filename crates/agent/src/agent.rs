@@ -7127,8 +7127,8 @@ mod internal_tests {
 
     #[test]
     fn test_select_catalog_skills_emits_issue_for_dropped_skills() {
-        // Each skill's name + description occupies ~10KB. With a 50KB
-        // budget, only the first ~5 visible skills fit; the rest must
+        // Each skill's name + description occupies ~10KB. With a 200KB
+        // budget, only the first ~19 visible skills fit; the rest must
         // appear as loading issues so the UI can surface them.
         let description = "x".repeat(10 * 1024);
         let mut skills = Vec::new();
@@ -7173,7 +7173,8 @@ mod internal_tests {
         let issue = &issues[0];
         assert_eq!(issue.kind, SkillLoadingIssueKind::CatalogBudgetExceeded);
         assert!(
-            issue.message.contains("50KB") && issue.message.contains("budget"),
+            issue.message.contains(&format!("{}KB", MAX_SKILL_DESCRIPTIONS_SIZE / 1024))
+                && issue.message.contains("budget"),
             "issue message {:?} should describe the budget",
             issue.message,
         );
