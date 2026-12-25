@@ -9526,6 +9526,9 @@ version = "0.1.0"
 dependencies = [
  "fs",
  "gpui",
+ "log",
+ "paths",
+ "serde_json",
  "settings",
 ]
 

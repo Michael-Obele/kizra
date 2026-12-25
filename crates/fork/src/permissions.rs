@@ -1,8 +1,11 @@
 //! Permission presets built on upstream tool permission settings.
 
 use fs::Fs;
-use gpui::{App, ReadGlobal};
+use gpui::App;
 use settings::{SettingsStore, ToolPermissionMode};
+
+const FORK_CONFIG_FILE: &str = "kizra-fork.json";
+const PRESETS_ENABLED_KEY: &str = "permissions_presets_enabled";
 
 const FILE_OPERATION_TOOLS: [&str; 6] = [
     "edit_file",
@@ -22,6 +25,10 @@ gpui::actions!(
         AllowAllPermissions,
         /// Allow file edits automatically; keep terminal commands on confirm.
         AutopilotPermissions,
+        /// Turn off Kizra permission presets.
+        DisablePermissionPresets,
+        /// Turn on Kizra permission presets.
+        EnablePermissionPresets,
     ]
 );
 
@@ -32,6 +39,10 @@ pub enum PermissionPreset {
     AllowAll,
     Autopilot,
 }
+
+struct PresetsEnabled(bool);
+
+impl gpui::Global for PresetsEnabled {}
 
 impl PermissionPreset {
     /// Global default applied when no per-tool or pattern rule matches.
@@ -54,8 +65,19 @@ impl PermissionPreset {
     }
 }
 
+/// Whether Kizra permission presets are enabled.
+pub fn presets_enabled(cx: &App) -> bool {
+    cx.global::<PresetsEnabled>().0
+}
+
 /// Writes a preset through the settings store, mirroring the permissions UI.
 pub fn apply_preset(preset: PermissionPreset, cx: &mut App) {
+    // Disabled presets are a no-op; handlers stay registered so re-enabling is
+    // one command palette action away.
+    if !presets_enabled(cx) {
+        return;
+    }
+
     let tool_modes = preset.tool_modes();
     let global_default = preset.global_default();
 
@@ -74,10 +96,66 @@ pub fn apply_preset(preset: PermissionPreset, cx: &mut App) {
     });
 }
 
+fn config_file_path() -> std::path::PathBuf {
+    paths::config_dir().join(FORK_CONFIG_FILE)
+}
+
+fn serialize_presets_enabled(enabled: bool) -> String {
+    format!(r#"{{"{PRESETS_ENABLED_KEY}": {enabled}}}"#)
+}
+
+fn parse_presets_enabled(contents: &str) -> bool {
+    let value: serde_json::Value = match serde_json::from_str(contents) {
+        Ok(value) => value,
+        Err(error) => {
+            log::warn!("kizra-fork: invalid {FORK_CONFIG_FILE}: {error}");
+            return true;
+        }
+    };
+    match value
+        .get(PRESETS_ENABLED_KEY)
+        .and_then(serde_json::Value::as_bool)
+    {
+        Some(enabled) => enabled,
+        None => true,
+    }
+}
+
+fn load_presets_enabled() -> bool {
+    let path = config_file_path();
+    match std::fs::read_to_string(&path) {
+        Ok(contents) => parse_presets_enabled(&contents),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => {
+            log::warn!("kizra-fork: failed to read {}: {error}", path.display());
+            true
+        }
+    }
+}
+
+fn save_presets_enabled(enabled: bool) {
+    let path = config_file_path();
+    if let Err(error) = std::fs::create_dir_all(paths::config_dir()) {
+        log::warn!("kizra-fork: failed to create config dir: {error}");
+        return;
+    }
+    if let Err(error) = std::fs::write(&path, serialize_presets_enabled(enabled)) {
+        log::warn!("kizra-fork: failed to write {}: {error}", path.display());
+    }
+}
+
+fn set_presets_enabled(enabled: bool, cx: &mut App) {
+    save_presets_enabled(enabled);
+    cx.global_mut::<PresetsEnabled>().0 = enabled;
+}
+
 pub fn init(cx: &mut App) {
+    cx.set_global(PresetsEnabled(load_presets_enabled()));
     cx.on_action(|_: &AskPermissions, cx| apply_preset(PermissionPreset::Ask, cx));
     cx.on_action(|_: &AllowAllPermissions, cx| apply_preset(PermissionPreset::AllowAll, cx));
     cx.on_action(|_: &AutopilotPermissions, cx| apply_preset(PermissionPreset::Autopilot, cx));
+    cx.on_action(|_: &DisablePermissionPresets, cx| set_presets_enabled(false, cx));
+    cx.on_action(|_: &EnablePermissionPresets, cx| set_presets_enabled(true, cx));
 }
 
 #[cfg(test)]
@@ -120,5 +198,28 @@ mod tests {
             !modes.iter().any(|(tool, _)| *tool == "terminal"),
             "terminal must inherit the global Confirm default"
         );
+    }
+
+    #[test]
+    fn test_presets_enabled_flag_round_trip() {
+        assert_eq!(
+            serialize_presets_enabled(true),
+            r#"{"permissions_presets_enabled": true}"#
+        );
+        for enabled in [true, false] {
+            assert_eq!(
+                parse_presets_enabled(&serialize_presets_enabled(enabled)),
+                enabled
+            );
+        }
+    }
+
+    #[test]
+    fn test_presets_enabled_defaults_on_for_missing_key_or_invalid_json() {
+        assert!(parse_presets_enabled("{}"));
+        assert!(parse_presets_enabled("not json"));
+        assert!(parse_presets_enabled(
+            r#"{"permissions_presets_enabled": "false"}"#
+        ));
     }
 }

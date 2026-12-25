@@ -139,6 +139,9 @@ Other entities can then register a callback to handle these events by doing `cx.
 - The wiring has four lines: workspace member, workspace dependency (`kizra_fork`), `crates/zed` dependency, one init call. If a sync drops one, `fork-check` fails before the build does.
 - The package is named `kizra_fork`, not `fork`: `fork` is a crates.io crate already used by `crates/cli`.
 - Review fork changes with the forge lenses before merging (`forge-logic` for correctness, `forge-security` for anything touching trust boundaries, `forge-verify` to prove it). A fork change without a forge verdict is not done.
+- Every fork feature ships with an off switch: persisted, default on, and discoverable from the same surface where the feature appears. "Ask" being the off switch is not enough if nobody can find it.
+- No hop ladders for users: using or disabling a fork feature must take at most two interactions from where the user already is (command palette, settings page, or the feature's own surface). If it needs a modal chain, a JSON edit by hand, or leaving the current surface, the design is wrong.
+- No hop ladders for maintainers either: a fork feature must work through `kizra_fork::init` plus at most one named seam file per concern. Needing three or more upstream edits means stop and redesign the seam, not push on.
 
 ## Build guidelines
 
