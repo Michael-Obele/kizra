@@ -8,6 +8,7 @@ pub mod about;
 pub mod permissions;
 
 pub use about::about_close_button;
+pub use permissions::permissions_button;
 
 use gpui::App;
 
