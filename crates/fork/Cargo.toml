@@ -13,4 +13,6 @@ path = "src/fork.rs"
 doctest = false
 
 [dependencies]
+fs.workspace = true
 gpui.workspace = true
+settings.workspace = true

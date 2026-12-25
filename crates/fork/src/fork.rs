@@ -4,6 +4,8 @@
 //! `fork/fork.toml` lists those seams and `script/fork-check` enforces the list
 //! in CI, so an upstream sync cannot quietly grow the fork's patch surface.
 
+pub mod permissions;
+
 use gpui::App;
 
 /// The fork's product name. The binary and path names derive from it.
@@ -14,6 +16,6 @@ pub const FORK_NAME: &str = "Kizra";
 /// Called once from `crates/zed/src/main.rs`. Keep this cheap: a feature
 /// registers its own settings and checks its own enable flag where it is used,
 /// so a disabled feature costs nothing at startup.
-pub fn init(_cx: &mut App) {
-    // Features register here. Each one keeps its own settings and off switch.
+pub fn init(cx: &mut App) {
+    permissions::init(cx);
 }

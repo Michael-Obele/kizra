@@ -23,7 +23,7 @@ upstream = "zed-industries/zed"
 "crates/zed/src/zed/open_listener.rs" = { owner = "identity", max_lines = 8, reason = "Fork identity, app-id, socket and scheme strings." }
 "crates/zed/src/zed/open_url_modal.rs" = { owner = "identity", max_lines = 1, reason = "Fork identity, app-id, socket and scheme strings." }
 "crates/zed/src/zed/windows_only_instance.rs" = { owner = "identity", max_lines = 1, reason = "Fork identity, app-id, socket and scheme strings." }
-"Cargo.lock" = { owner = "deps", max_lines = 8, reason = "Workspace wiring for fork-owned code and the lockfile." }
+"Cargo.lock" = { owner = "deps", max_lines = 10, reason = "Workspace wiring for fork-owned code and the lockfile, including permissions presets dependencies." }
 "Cargo.toml" = { owner = "deps", max_lines = 2, reason = "Workspace wiring for fork-owned code and the lockfile." }
 "crates/zed/Cargo.toml" = { owner = "deps", max_lines = 17, reason = "Workspace wiring for fork-owned code and the lockfile." }
 "crates/auto_update/src/auto_update.rs" = { owner = "update", max_lines = 122, reason = "Updater repo, assets, install layout and retry handling." }
@@ -35,7 +35,7 @@ upstream = "zed-industries/zed"
 "crates/title_bar/src/title_bar.rs" = { owner = "ui", max_lines = 3, reason = "Product-facing Kizra strings." }
 "crates/util/src/util.rs" = { owner = "ui", max_lines = 3, reason = "Product-facing Kizra strings." }
 "crates/zed/src/main.rs" = { owner = "ui", max_lines = 5, reason = "Product-facing Kizra strings." }
-"crates/zed/src/zed.rs" = { owner = "ui", max_lines = 1, reason = "Product-facing Kizra strings." }
+"crates/zed/src/zed.rs" = { owner = "ui", max_lines = 15, reason = "Product-facing Kizra strings; About window close button." }
 "crates/zed/src/zed/app_menus.rs" = { owner = "ui", max_lines = 4, reason = "Product-facing Kizra strings." }
 "crates/zed/src/zed/move_to_applications.rs" = { owner = "ui", max_lines = 6, reason = "Product-facing Kizra strings." }
 "assets/settings/default.json" = { owner = "theme", max_lines = 12, reason = "Default theme and the readability override." }

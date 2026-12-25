@@ -90,7 +90,7 @@ use std::{
 use terminal_view::terminal_panel::{self, TerminalPanel};
 use theme::{ActiveTheme, SystemAppearance, ThemeRegistry};
 use theme_settings::{ThemeSettings, load_user_theme};
-use ui::{Navigable, NavigableEntry, PopoverMenuHandle, TintColor, prelude::*};
+use ui::{Navigable, NavigableEntry, PopoverMenuHandle, TintColor, Tooltip, prelude::*};
 use util::markdown::MarkdownString;
 use util::rel_path::RelPath;
 use util::{ResultExt, asset_str, maybe};
@@ -1647,6 +1647,7 @@ fn open_about_window(cx: &mut App) {
                         window.remove_window();
                     }))
                     .min_w_0()
+                    .relative()
                     .size_full()
                     .bg(cx.theme().colors().editor_background)
                     .text_color(cx.theme().colors().text)
@@ -1655,6 +1656,18 @@ fn open_about_window(cx: &mut App) {
                     .gap_4()
                     .text_center()
                     .justify_between()
+                    // Linux floating windows lack a visible close affordance; Esc remains bound below.
+                    .child(
+                        div().absolute().top_2().right_2().child(
+                            IconButton::new("close_about", IconName::Close)
+                                .icon_size(IconSize::Small)
+                                .aria_label("Close")
+                                .tooltip(Tooltip::text("Close"))
+                                .on_click(|_, window, _cx| {
+                                    window.remove_window();
+                                }),
+                        ),
+                    )
                     .child(
                         v_flex()
                             .w_full()

@@ -132,6 +132,14 @@ While updating an entity (`cx: Context<T>`), it can emit an event using `cx.emit
 
 Other entities can then register a callback to handle these events by doing `cx.subscribe(other_entity, |this, other_entity, event, cx| ...)`. This will return a `Subscription` which deregisters the callback when dropped.  Typically `cx.subscribe` happens when creating a new entity and the subscriptions are stored in a `_subscriptions: Vec<Subscription>` field.
 
+## Kizra fork injection
+
+- Fork behaviour lives in `crates/fork` (package `kizra_fork`, one `kizra_fork::init(cx)` call in `crates/zed/src/main.rs`). Never add a feature to an upstream file; add a named seam instead.
+- Every upstream file the fork edits is listed in `fork/fork.toml` with an owner, a measured `max_lines` budget, and a reason. `script/fork-check` (run in the mcp-nightly prepare job) enforces the manifest and the wiring.
+- The wiring has four lines: workspace member, workspace dependency (`kizra_fork`), `crates/zed` dependency, one init call. If a sync drops one, `fork-check` fails before the build does.
+- The package is named `kizra_fork`, not `fork`: `fork` is a crates.io crate already used by `crates/cli`.
+- Review fork changes with the forge lenses before merging (`forge-logic` for correctness, `forge-security` for anything touching trust boundaries, `forge-verify` to prove it). A fork change without a forge verdict is not done.
+
 ## Build guidelines
 
 - Use `./script/clippy` instead of `cargo clippy`
