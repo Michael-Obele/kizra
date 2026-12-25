@@ -1,8 +1,10 @@
 //! Permission presets built on upstream tool permission settings.
 
+use agent_settings::AgentSettings;
 use fs::Fs;
-use gpui::{App, ReadGlobal};
-use settings::{SettingsStore, ToolPermissionMode};
+use gpui::{Action, App, ReadGlobal};
+use settings::{Settings, SettingsStore, ToolPermissionMode};
+use ui::{ContextMenu, PopoverMenu, Tooltip, prelude::*};
 
 const FORK_CONFIG_FILE: &str = "kizra-fork.json";
 const PRESETS_ENABLED_KEY: &str = "permissions_presets_enabled";
@@ -61,6 +63,30 @@ impl PermissionPreset {
                 .map(|tool| (*tool, ToolPermissionMode::Allow))
                 .collect(),
         }
+    }
+}
+
+/// Derives the active preset from compiled tool permission settings.
+pub fn current_preset(
+    global: ToolPermissionMode,
+    owned_allows: usize,
+    owned_total: usize,
+) -> PermissionPreset {
+    if global == ToolPermissionMode::Allow {
+        return PermissionPreset::AllowAll;
+    }
+    if owned_total > 0 && owned_allows == owned_total {
+        return PermissionPreset::Autopilot;
+    }
+    PermissionPreset::Ask
+}
+
+/// Short label for the active preset in the composer toolbar.
+pub fn preset_label(preset: PermissionPreset) -> &'static str {
+    match preset {
+        PermissionPreset::Ask => "Default permissions",
+        PermissionPreset::AllowAll => "Allow all",
+        PermissionPreset::Autopilot => "Autopilot",
     }
 }
 
@@ -130,6 +156,95 @@ pub fn apply_preset(preset: PermissionPreset, cx: &mut App) {
             }
         }
     });
+}
+
+/// Renders the composer toolbar button showing the active permission preset.
+pub fn permissions_button(cx: &App) -> impl IntoElement {
+    let permissions = &AgentSettings::get_global(cx).tool_permissions;
+    let owned_allows = AUTOPILOT_EDIT_TOOLS
+        .iter()
+        .filter(|tool| {
+            permissions.tools.get(*tool).and_then(|rules| rules.default)
+                == Some(ToolPermissionMode::Allow)
+        })
+        .count();
+    let enabled = presets_enabled(cx);
+    let preset = current_preset(
+        permissions.default,
+        owned_allows,
+        AUTOPILOT_EDIT_TOOLS.len(),
+    );
+    let label = if enabled {
+        preset_label(preset)
+    } else {
+        "Presets off"
+    };
+    // Shield matches the permissions affordance other editors use here.
+    let icon = IconName::Shield;
+    let trigger = Button::new("kizra-permissions-button", label)
+        .start_icon(Icon::new(icon).size(IconSize::Small))
+        .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::Small))
+        .size(ButtonSize::Compact)
+        .style(ButtonStyle::Subtle)
+        .label_size(LabelSize::Small)
+        .aria_label(format!("Permissions: {label}"));
+
+    PopoverMenu::new("kizra-permissions-menu")
+        .trigger_with_tooltip(trigger, Tooltip::text("Permissions"))
+        .anchor(gpui::Anchor::BottomRight)
+        .offset(gpui::point(px(0.), px(-2.)))
+        .menu(move |window, cx| {
+            Some(ContextMenu::build(window, cx, |menu, _, _| {
+                let mut menu = menu.toggleable_entry(
+                    "Default permissions",
+                    enabled && preset == PermissionPreset::Ask,
+                    IconPosition::End,
+                    Some(Box::new(AskPermissions)),
+                    |window, cx| window.dispatch_action(AskPermissions.boxed_clone(), cx),
+                );
+                menu = menu.toggleable_entry(
+                    "Allow all",
+                    enabled && preset == PermissionPreset::AllowAll,
+                    IconPosition::End,
+                    Some(Box::new(AllowAllPermissions)),
+                    |window, cx| window.dispatch_action(AllowAllPermissions.boxed_clone(), cx),
+                );
+                menu = menu.toggleable_entry(
+                    "Autopilot (Preview)",
+                    enabled && preset == PermissionPreset::Autopilot,
+                    IconPosition::End,
+                    Some(Box::new(AutopilotPermissions)),
+                    |window, cx| window.dispatch_action(AutopilotPermissions.boxed_clone(), cx),
+                );
+                menu = menu.separator();
+                let menu = if enabled {
+                    menu.entry(
+                        "Disable permission presets",
+                        Some(Box::new(DisablePermissionPresets)),
+                        |window, cx| {
+                            window.dispatch_action(DisablePermissionPresets.boxed_clone(), cx)
+                        },
+                    )
+                } else {
+                    menu.entry(
+                        "Enable permission presets",
+                        Some(Box::new(EnablePermissionPresets)),
+                        |window, cx| {
+                            window.dispatch_action(EnablePermissionPresets.boxed_clone(), cx)
+                        },
+                    )
+                };
+                menu.entry("Tool permissions settings…", None, |window, cx| {
+                    window.dispatch_action(
+                        Box::new(zed_actions::OpenSettingsAt {
+                            path: "agent.tool_permissions".to_string(),
+                            target: None,
+                        }),
+                        cx,
+                    );
+                })
+            }))
+        })
 }
 
 fn config_file_path() -> std::path::PathBuf {
@@ -247,6 +362,48 @@ pub fn init(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_current_preset_global_allow_wins() {
+        let total = AUTOPILOT_EDIT_TOOLS.len();
+        assert_eq!(
+            current_preset(ToolPermissionMode::Allow, 0, total),
+            PermissionPreset::AllowAll
+        );
+        assert_eq!(
+            current_preset(ToolPermissionMode::Allow, total, total),
+            PermissionPreset::AllowAll
+        );
+    }
+
+    #[test]
+    fn test_current_preset_all_owned_allows_is_autopilot() {
+        let total = AUTOPILOT_EDIT_TOOLS.len();
+        assert_eq!(
+            current_preset(ToolPermissionMode::Confirm, total, total),
+            PermissionPreset::Autopilot
+        );
+    }
+
+    #[test]
+    fn test_current_preset_partial_or_zero_owned_is_ask() {
+        let total = AUTOPILOT_EDIT_TOOLS.len();
+        assert_eq!(
+            current_preset(ToolPermissionMode::Confirm, total - 1, total),
+            PermissionPreset::Ask
+        );
+        assert_eq!(
+            current_preset(ToolPermissionMode::Confirm, 0, 0),
+            PermissionPreset::Ask
+        );
+    }
+
+    #[test]
+    fn test_preset_label_strings() {
+        assert_eq!(preset_label(PermissionPreset::Ask), "Default permissions");
+        assert_eq!(preset_label(PermissionPreset::AllowAll), "Allow all");
+        assert_eq!(preset_label(PermissionPreset::Autopilot), "Autopilot");
+    }
 
     #[test]
     fn test_ask_preset_restores_confirm_default() {

@@ -505,6 +505,7 @@ dependencies = [
  "indoc",
  "itertools 0.14.0",
  "jsonschema",
+ "kizra_fork",
  "language",
  "language_model",
  "language_model_selector",
@@ -1405,6 +1406,7 @@ dependencies = [
  "db",
  "futures 0.3.34",
  "futures-lite 2.6.1",
+ "github_releases",
  "gpui",
  "http_client",
  "log",
@@ -9524,6 +9526,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 name = "kizra_fork"
 version = "0.1.0"
 dependencies = [
+ "agent_settings",
  "fs",
  "gpui",
  "log",
@@ -9531,6 +9534,7 @@ dependencies = [
  "serde_json",
  "settings",
  "ui",
+ "zed_actions",
 ]
 
 [[package]]

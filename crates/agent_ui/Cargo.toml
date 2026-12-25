@@ -68,6 +68,7 @@ idna.workspace = true
 indoc.workspace = true
 itertools.workspace = true
 jsonschema.workspace = true
+kizra_fork.workspace = true
 language.workspace = true
 language_model.workspace = true
 language_model_selector.workspace = true

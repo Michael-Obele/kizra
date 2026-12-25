@@ -13,6 +13,7 @@ path = "src/fork.rs"
 doctest = false
 
 [dependencies]
+agent_settings.workspace = true
 fs.workspace = true
 gpui.workspace = true
 log.workspace = true
@@ -20,3 +21,4 @@ paths.workspace = true
 serde_json.workspace = true
 settings.workspace = true
 ui.workspace = true
+zed_actions.workspace = true
