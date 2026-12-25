@@ -1,0 +1,6 @@
+<svg width="512" height="512" viewBox="0 0 32 32" xmlns="http://www.w3.org/2000/svg"
+     style="color:#F2EEE6; --accent:#E8843C; background:transparent; border-radius:7px; display:block">
+  <style>.accent{fill:var(--accent);stroke:var(--accent)}</style>
+  <rect x="4" y="5" width="16" height="16" rx="4" fill="currentColor"/>
+          <rect x="12" y="11" width="16" height="16" rx="4" fill="none" stroke="currentColor" stroke-width="2.5"/>
+</svg>
