@@ -1596,7 +1596,7 @@ impl SettingsPageItem {
                                     let option_id = option.id;
                                     Button::new(
                                         (
-                                            gpui::ElementId::from(row_id.as_str()),
+                                            gpui::ElementId::from(row_id.clone()),
                                             gpui::SharedString::from(option_id),
                                         ),
                                         option.label,
