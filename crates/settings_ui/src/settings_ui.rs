@@ -1635,7 +1635,7 @@ impl SettingsPageItem {
                                             else {
                                                 return;
                                             };
-                                            settings_window.update_in(cx, |this, window, cx| {
+                                            settings_window.update(cx, |this, cx| {
                                                 refresh_kizra_pages(this, window, cx);
                                                 cx.notify();
                                                 let weak = cx.weak_entity();
@@ -1645,9 +1645,9 @@ impl SettingsPageItem {
                                                     else {
                                                         return;
                                                     };
-                                                    settings_window.update_in(
+                                                    settings_window.update(
                                                         cx,
-                                                        |this, window, cx| {
+                                                        |this, cx| {
                                                             refresh_kizra_pages(this, window, cx);
                                                             cx.notify();
                                                         },
