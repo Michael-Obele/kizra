@@ -658,7 +658,13 @@ pub fn show_link_definition(
                     if links.is_empty()
                         && let Some((local_range, local_link)) = pending_local_link
                     {
-                        symbol_range = Some(RangeInEditor::Text(local_range));
+                        let snapshot =
+                            this.read_with(cx, |editor, cx| editor.buffer.read(cx).snapshot(cx))?;
+                        if let Some(range) =
+                            snapshot.buffer_anchor_range_to_anchor_range(local_range)
+                        {
+                            symbol_range = Some(RangeInEditor::Text(range));
+                        }
                         links.push(local_link);
                     }
 
@@ -1843,7 +1849,7 @@ pub(crate) async fn find_markdown_local_link(
     if snapshot.len() > MAX_MARKDOWN_LOCAL_LINK_SCAN_BYTES {
         return None;
     }
-    let links = buffer.read_with(cx, |_, cx| markdown_local_links_cached(&snapshot, cx));
+    let links = cx.update(|cx| markdown_local_links_cached(&snapshot, cx));
     let link = links
         .iter()
         .find(|link| link.usage_range.start <= offset && offset <= link.usage_range.end)?

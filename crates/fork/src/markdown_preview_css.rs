@@ -1476,7 +1476,7 @@ fn apply_border_widths(border_widths: &mut EdgesRefinement<AbsoluteLength>, widt
 
 fn current_padding_px(padding: Option<DefiniteLength>, rem_base: f32) -> f32 {
     match padding {
-        Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(pixels))) => pixels.0,
+        Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(pixels))) => f32::from(pixels),
         Some(DefiniteLength::Absolute(AbsoluteLength::Rems(rems_value))) => rems_value.0 * rem_base,
         Some(DefiniteLength::Fraction(fraction)) => fraction * rem_base,
         None => 0.0,
@@ -1513,8 +1513,7 @@ fn apply_declaration(
             }
             "font-size" => {
                 if let Some(font_size) = font_size_absolute(value, em_base, rem_base) {
-                    style.container_style.text.font_size =
-                        Some(Length::Definite(DefiniteLength::Absolute(font_size)));
+                    style.container_style.text.font_size = Some(font_size);
                     style.base_text_style.font_size = font_size;
                 }
             }
@@ -1554,8 +1553,7 @@ fn apply_declaration(
         CssSelector::Heading(level) => match property {
             "font-size" => {
                 if let Some(font_size) = font_size_absolute(value, em_base, rem_base) {
-                    heading_level_refinement(style, level).font_size =
-                        Some(Length::Definite(DefiniteLength::Absolute(font_size)));
+                    heading_level_refinement(style, level).font_size = Some(font_size);
                 }
             }
             "font-weight" => {
@@ -1629,8 +1627,7 @@ fn apply_declaration(
             }
             "font-size" => {
                 if let Some(font_size) = font_size_absolute(value, em_base, rem_base) {
-                    style.inline_code.font_size =
-                        Some(Length::Definite(DefiniteLength::Absolute(font_size)));
+                    style.inline_code.font_size = Some(font_size);
                 }
             }
             "color" => {
@@ -1694,8 +1691,7 @@ fn apply_declaration(
             }
             "font-size" => {
                 if let Some(font_size) = font_size_absolute(value, em_base, rem_base) {
-                    style.code_block.text.font_size =
-                        Some(Length::Definite(DefiniteLength::Absolute(font_size)));
+                    style.code_block.text.font_size = Some(font_size);
                 }
             }
             "line-height" => {
