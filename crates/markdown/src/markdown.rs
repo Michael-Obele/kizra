@@ -5416,7 +5416,7 @@ impl RenderedText {
     fn line_for_source_index(&self, source_index: usize) -> Option<&Rc<RenderedLine>> {
         let mut preceding: Option<(&Rc<RenderedLine>, usize)> = None;
         let mut first_by_start: Option<(&Rc<RenderedLine>, usize)> = None;
-        for line in &self.lines {
+        for line in self.lines.iter() {
             let Some(first_mapping) = line.source_mappings.first() else {
                 continue;
             };
