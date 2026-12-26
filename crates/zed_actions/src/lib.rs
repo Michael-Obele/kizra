@@ -907,6 +907,8 @@ pub mod preview {
                 OpenPreview,
                 /// Opens a markdown preview in a split pane.
                 OpenPreviewToTheSide,
+                /// Locks the preview to the current file.
+                TogglePreviewLock,
             ]
         );
     }

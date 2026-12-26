@@ -56,7 +56,7 @@ use zed_actions::{DecreaseBufferFontSize, IncreaseBufferFontSize, ResetBufferFon
 use crate::markdown_preview_settings::MarkdownPreviewSettings;
 use crate::{
     CloseAndReturnToEditor, OpenFollowingPreview, OpenPreview, OpenPreviewToTheSide, ScrollDown,
-    ScrollDownByItem,
+    ScrollDownByItem, TogglePreviewLock,
 };
 use crate::{ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, ScrollUp, ScrollUpByItem};
 
@@ -111,6 +111,8 @@ pub enum MarkdownPreviewMode {
     Default,
     /// The preview will "follow" the currently active editor.
     Follow,
+    /// The preview is locked to its current file and will not follow active editor changes.
+    Locked,
 }
 
 impl MarkdownPreviewMode {
@@ -118,14 +120,23 @@ impl MarkdownPreviewMode {
         match self {
             Self::Default => 0,
             Self::Follow => 1,
+            Self::Locked => 2,
         }
     }
 
     fn from_db(value: i64) -> Self {
         match value {
             1 => Self::Follow,
+            2 => Self::Locked,
             _ => Self::Default,
         }
+    }
+}
+
+fn toggled_mode(mode: MarkdownPreviewMode) -> MarkdownPreviewMode {
+    match mode {
+        MarkdownPreviewMode::Locked => MarkdownPreviewMode::Default,
+        _ => MarkdownPreviewMode::Locked,
     }
 }
 
@@ -255,6 +266,12 @@ impl MarkdownPreviewView {
                 cx.notify();
             }
         });
+
+        workspace.register_action(move |workspace, _: &TogglePreviewLock, window, cx| {
+            if let Some(preview) = resolve_preview_for_toggle(workspace, window, cx) {
+                preview.update(cx, |preview, cx| preview.toggle_lock(cx));
+            }
+        });
     }
 
     pub fn open_preview_in_pane(
@@ -354,13 +371,15 @@ impl MarkdownPreviewView {
     ) -> Option<(Entity<MarkdownPreviewView>, usize)> {
         let target_buffer = editor.read(cx).buffer().read(cx).as_singleton()?;
         let view = pane.items_of_type::<MarkdownPreviewView>().find(|view| {
-            // Only look for independent (Default mode) previews, not Follow previews.
+            // Only look for independent (Default or Locked mode) previews, not Follow previews.
             // Match by buffer entity rather than editor entity so the lookup survives
             // workspace restoration, where the preview's bound editor may differ from
             // the editor the user is currently invoking the action on even though both
             // wrap the same source buffer.
-            view.read(cx).mode == MarkdownPreviewMode::Default
-                && view.read(cx).is_previewing(&target_buffer, cx)
+            matches!(
+                view.read(cx).mode,
+                MarkdownPreviewMode::Default | MarkdownPreviewMode::Locked
+            ) && view.read(cx).is_previewing(&target_buffer, cx)
         })?;
         let index = pane.index_for_item(&view)?;
         Some((view, index))
@@ -491,32 +510,32 @@ impl MarkdownPreviewView {
 
             this.set_editor(active_editor, window, cx);
 
-            match mode {
-                MarkdownPreviewMode::Follow => {
-                    if let Some(workspace) = &workspace.upgrade() {
-                        cx.observe_in(workspace, window, |this, workspace, window, cx| {
-                            let item = workspace.read(cx).active_item(cx);
-                            this.workspace_updated(item, window, cx);
-                        })
-                        .detach();
-                    } else {
-                        log::error!("Failed to listen to workspace updates");
-                    }
-                }
-                MarkdownPreviewMode::Default => {
-                    // After workspace restoration the bound editor may be an orphan that
-                    // wraps the right buffer but isn't the canonical Editor instance in
-                    // any pane. Re-binding to the workspace's editor for our buffer is
-                    // what restores cursor-driven scroll sync — `SelectionsChanged` only
-                    // fires from the editor the user actually interacts with.
-                    //
-                    // Subscribing to `workspace::Event` (rather than `observe`) keeps the
-                    // rebind check off the cursor-move hot path; `observe` would fire on
-                    // every workspace `cx.notify`.
-                    if let Some(workspace) = &workspace.upgrade() {
-                        cx.subscribe_in(workspace, window, Self::on_workspace_event)
-                            .detach();
-                    }
+            // After workspace restoration the bound editor may be an orphan that
+            // wraps the right buffer but isn't the canonical Editor instance in
+            // any pane. Re-binding to the workspace's editor for our buffer is
+            // what restores cursor-driven scroll sync — `SelectionsChanged` only
+            // fires from the editor the user actually interacts with.
+            //
+            // Subscribing to `workspace::Event` (rather than `observe`) keeps the
+            // rebind check off the cursor-move hot path; `observe` would fire on
+            // every workspace `cx.notify`. This subscription is registered for
+            // every mode so toggling between Default and Locked keeps the
+            // same-buffer rebind; `on_workspace_event` ignores it while Follow.
+            if let Some(workspace) = &workspace.upgrade() {
+                cx.subscribe_in(workspace, window, Self::on_workspace_event)
+                    .detach();
+            }
+            if mode == MarkdownPreviewMode::Follow {
+                if let Some(workspace) = &workspace.upgrade() {
+                    // Detached subscriptions cannot be cancelled on toggle, so
+                    // `workspace_updated` re-checks the mode before switching.
+                    cx.observe_in(workspace, window, |this, workspace, window, cx| {
+                        let item = workspace.read(cx).active_item(cx);
+                        this.workspace_updated(item, window, cx);
+                    })
+                    .detach();
+                } else {
+                    log::error!("Failed to listen to workspace updates");
                 }
             }
 
@@ -530,6 +549,9 @@ impl MarkdownPreviewView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.mode != MarkdownPreviewMode::Follow {
+            return;
+        }
         if let Some(item) = active_item
             && item.item_id() != cx.entity_id()
             && let Some(editor) = item.act_as::<Editor>(cx)
@@ -683,6 +705,9 @@ impl MarkdownPreviewView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.mode == MarkdownPreviewMode::Follow {
+            return;
+        }
         if !matches!(
             event,
             workspace::Event::ItemAdded { .. } | workspace::Event::ItemRemoved { .. }
@@ -1208,6 +1233,14 @@ impl MarkdownPreviewView {
         cx.notify();
     }
 
+    fn toggle_lock(&mut self, cx: &mut Context<Self>) {
+        self.mode = toggled_mode(self.mode);
+        // `SourceEditorChanged` is the event `should_serialize` persists on, so
+        // emitting it routes the new mode through the existing save-to-db path.
+        cx.emit(MarkdownPreviewEvent::SourceEditorChanged);
+        cx.notify();
+    }
+
     fn close_and_return_to_editor(
         &mut self,
         _: &CloseAndReturnToEditor,
@@ -1598,9 +1631,36 @@ fn find_preview_for_buffer(
     workspace
         .items_of_type::<MarkdownPreviewView>(cx)
         .find(|view| {
-            view.read(cx).mode == MarkdownPreviewMode::Default
-                && view.read(cx).is_previewing(buffer, cx)
+            matches!(
+                view.read(cx).mode,
+                MarkdownPreviewMode::Default | MarkdownPreviewMode::Locked
+            ) && view.read(cx).is_previewing(buffer, cx)
         })
+}
+
+fn resolve_preview_for_toggle(
+    workspace: &Workspace,
+    window: &Window,
+    cx: &App,
+) -> Option<Entity<MarkdownPreviewView>> {
+    // The item the action was aimed at: the focused item (tab-menu clicks focus
+    // the preview's handle before dispatching) or the active item.
+    if let Some(preview) = workspace
+        .item_for_action(window, cx)
+        .and_then(|item| item.act_as::<MarkdownPreviewView>(cx))
+    {
+        return Some(preview);
+    }
+    // Editor-focused invocation (palette/keybinding): the preview bound to the
+    // active editor's buffer, in any pane. Prefer an independent preview, then
+    // fall back to a Follow preview bound to the same buffer.
+    let editor = workspace.active_item_as::<Editor>(cx)?;
+    let buffer = editor.read(cx).buffer().read(cx).as_singleton()?;
+    find_preview_for_buffer(workspace, &buffer, cx).or_else(|| {
+        workspace
+            .items_of_type::<MarkdownPreviewView>(cx)
+            .find(|view| view.read(cx).is_previewing(&buffer, cx))
+    })
 }
 
 fn open_markdown_link_in_preview(
@@ -1967,7 +2027,15 @@ impl Item for MarkdownPreviewView {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Vec<(SharedString, Box<dyn Action>)> {
-        vec![("Show Source".into(), Box::new(CloseAndReturnToEditor))]
+        let toggle_label = if self.mode == MarkdownPreviewMode::Locked {
+            "Unlock Preview"
+        } else {
+            "Lock Preview"
+        };
+        vec![
+            ("Show Source".into(), Box::new(CloseAndReturnToEditor)),
+            (toggle_label.into(), Box::new(TogglePreviewLock)),
+        ]
     }
 
     fn added_to_workspace(
@@ -1976,7 +2044,7 @@ impl Item for MarkdownPreviewView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.mode != MarkdownPreviewMode::Default {
+        if self.mode == MarkdownPreviewMode::Follow {
             return;
         }
         if let Some(editor) = self.find_canonical_editor(workspace, cx)
@@ -2543,12 +2611,12 @@ mod persistence {
 
 #[cfg(test)]
 mod tests {
-    use crate::CloseAndReturnToEditor;
     use crate::OpenPreview;
     use crate::markdown_preview_view::ImageSource;
     use crate::markdown_preview_view::Resource;
     use crate::markdown_preview_view::resolve_preview_image;
     use crate::markdown_preview_view::resolve_project_path_for_preview_image;
+    use crate::{CloseAndReturnToEditor, TogglePreviewLock};
     use buffer_diff::BufferDiff;
     use editor::Editor;
     use editor::items::open_resolved_target;
@@ -2577,8 +2645,8 @@ mod tests {
     };
 
     use super::{
-        MarkdownPreviewView, open_preview_url, reset_persisted_font_size,
-        should_move_editor_selection,
+        MarkdownPreviewMode, MarkdownPreviewView, open_preview_url, reset_persisted_font_size,
+        should_move_editor_selection, toggled_mode,
     };
 
     #[gpui::test]
@@ -2717,6 +2785,37 @@ mod tests {
     fn preview_scroll_sync_ignores_missing_index() {
         assert!(!should_move_editor_selection(true, None, None));
         assert!(!should_move_editor_selection(true, None, Some(42)));
+    }
+
+    #[test]
+    fn preview_mode_db_roundtrip_includes_locked() {
+        assert_eq!(MarkdownPreviewMode::Locked.to_db(), 2);
+        assert_eq!(MarkdownPreviewMode::from_db(2), MarkdownPreviewMode::Locked);
+        assert_eq!(MarkdownPreviewMode::from_db(1), MarkdownPreviewMode::Follow);
+        assert_eq!(
+            MarkdownPreviewMode::from_db(0),
+            MarkdownPreviewMode::Default
+        );
+        assert_eq!(
+            MarkdownPreviewMode::from_db(99),
+            MarkdownPreviewMode::Default
+        );
+    }
+
+    #[test]
+    fn toggled_mode_locks_from_follow_and_default_and_unlocks_to_default() {
+        assert_eq!(
+            toggled_mode(MarkdownPreviewMode::Follow),
+            MarkdownPreviewMode::Locked
+        );
+        assert_eq!(
+            toggled_mode(MarkdownPreviewMode::Default),
+            MarkdownPreviewMode::Locked
+        );
+        assert_eq!(
+            toggled_mode(MarkdownPreviewMode::Locked),
+            MarkdownPreviewMode::Default
+        );
     }
 
     #[gpui::test]
@@ -3876,6 +3975,130 @@ mod tests {
 
         assert_editor_is_active_and_focused(cx, &multi_workspace, &editor);
         assert_no_markdown_preview_items(cx, &multi_workspace);
+    }
+
+    #[gpui::test]
+    async fn locked_following_preview_stays_bound_to_its_buffer(cx: &mut TestAppContext) {
+        let (project, _workspace, multi_workspace) = markdown_workspace(
+            cx,
+            json!({
+                "a.md": "# A\n",
+                "b.md": "# B\n",
+            }),
+            false,
+        )
+        .await;
+
+        let first_item =
+            open_project_file(cx, &project, &multi_workspace, "a.md", None, true).await;
+        let first_editor = first_item.act_as::<Editor>(cx).unwrap();
+        let first_buffer = cx.update(|cx| {
+            first_editor
+                .read(cx)
+                .buffer()
+                .read(cx)
+                .as_singleton()
+                .unwrap()
+        });
+
+        let preview = multi_workspace
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    let editor: Entity<Editor> = workspace.active_item_as(cx).unwrap();
+                    let languages = project.read(cx).languages().clone();
+                    let view = MarkdownPreviewView::new(
+                        MarkdownPreviewMode::Follow,
+                        editor,
+                        workspace.weak_handle(),
+                        languages,
+                        window,
+                        cx,
+                    );
+                    workspace.active_pane().update(cx, |pane, cx| {
+                        pane.add_item(Box::new(view.clone()), true, true, None, window, cx)
+                    });
+                    view
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        multi_workspace
+            .update(cx, |_, window, cx| {
+                assert!(
+                    preview.read(cx).focus_handle.contains_focused(window, cx),
+                    "preview must be focused for the keyboard action to dispatch to it"
+                );
+                window.dispatch_action(Box::new(TogglePreviewLock), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            assert_eq!(preview.read(cx).mode, MarkdownPreviewMode::Locked);
+        });
+
+        open_project_file(cx, &project, &multi_workspace, "b.md", None, true).await;
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let view = preview.read(cx);
+            assert_eq!(view.mode, MarkdownPreviewMode::Locked);
+            assert!(
+                view.is_previewing(&first_buffer, cx),
+                "locked preview must stay bound to the first buffer"
+            );
+        });
+
+        let labels = multi_workspace
+            .update(cx, |_, window, cx| {
+                preview.update(cx, |view, cx| {
+                    view.tab_extra_context_menu_actions(window, cx)
+                        .into_iter()
+                        .map(|(label, _action)| label.to_string())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .unwrap();
+        assert_eq!(labels, ["Show Source", "Unlock Preview"]);
+
+        multi_workspace
+            .update(cx, |_, window, cx| {
+                preview.read(cx).focus_handle.focus(window, cx);
+                window.dispatch_action(Box::new(TogglePreviewLock), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let view = preview.read(cx);
+            assert_eq!(view.mode, MarkdownPreviewMode::Default);
+            assert!(view.is_previewing(&first_buffer, cx));
+        });
+
+        // Editor-focused dispatch (palette/keybinding): the workspace handler
+        // resolves the preview bound to the active editor's buffer.
+        multi_workspace
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    assert!(workspace.activate_item(&first_editor, true, true, window, cx));
+                });
+                assert!(
+                    first_editor
+                        .read(cx)
+                        .focus_handle(cx)
+                        .contains_focused(window, cx),
+                    "editor must be focused for the workspace-level dispatch"
+                );
+                window.dispatch_action(Box::new(TogglePreviewLock), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            assert_eq!(preview.read(cx).mode, MarkdownPreviewMode::Locked);
+            assert!(preview.read(cx).is_previewing(&first_buffer, cx));
+        });
     }
 
     #[gpui::test]
