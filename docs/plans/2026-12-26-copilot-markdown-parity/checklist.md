@@ -25,6 +25,39 @@ Every row was checked against this repo on 2026-12-26 (file paths in the researc
 Style tokens for the preview live in `../2026-12-26-vscode-parity/markdown-reader.md` (M8);
 this checklist covers behaviour Copilot and Markdown are missing, not typography.
 
+## Changelog audit 2026-12-26
+
+Swept the GitHub Copilot changelog 2021-2026 (794 entries in 2025-26 alone) plus VS Code release
+notes, then diffed against the map above and the shipped set. Most announcements are already
+present upstream in Zed (ghost text, Next Edit Suggestions, inline/sidebar chat, approvals,
+model picker + reasoning effort, MCP, commit-message generation in the Git panel, subagent
+views, dev containers, edit-prediction scopes) or shipped above. GitHub lock-in features
+(Copilot CLI, cloud coding agent, Copilot on GitHub.com/PRs/Mobile/JetBrains billing and
+model-routing announcements, Spaces, Autofix, Spark) are excluded by policy: they only work
+inside GitHub's hosted ecosystem.
+
+Portable gaps still worth building, smallest first:
+
+| Feature | Kizra today | Build sketch |
+| --- | --- | --- |
+| `!command` direct-run in composer | Absent (no `!` handling in message editor) | Local slash-style command: `!git status` runs in terminal tool without a model turn |
+| `/alt-text` builtin prompt | Absent (only `/explain` `/fix` `/tests`) | One more template in the C2 builtin set for image alt text |
+| AI co-author trailer toggle | Commit modal has signoff, no AI co-author trailer setting | Settings bool + trailer appended in commit modal flow |
+| Checkpoint restore file-change summary | Generic toast only | List changed/deleted/created files in restore toast (data already computed in C9) |
+| Fork thread from a message/checkpoint | Absent (new-thread only) | Clone thread entries up to the chosen message into a new native thread |
+| Merge-conflict resolution action | No dedicated action (agent can edit manually) | Code action / slash prompt seeded with conflicted file context |
+| Agent hooks (pre/post tool events) | Absent (no hook execution in agent.rs) | `.github/hooks/*.json` config + script runner at tool-call seams, approval-gated like terminal |
+| Nested instructions (`AGENTS.md` in subfolders) | Root rules file per worktree only (`prompt_store`) | Walk file's directory chain collecting nested rules files into project context |
+| MCP sampling | Explicitly `sampling: None` (`context_server/protocol.rs`) | Route sampling requests to the utility/compaction model with approval |
+| Send Later / scheduled prompts | Absent | Persist scheduled thread prompts, dispatch at time via existing thread machinery |
+| Screenshot attachment | Paste-image exists; no OS capture | Platform screenshot (Linux: grim/specctl fallback) attached as image mention |
+| Custom-agent handoffs | Parsed files ignore `handoffs` (C7) | After a turn, offer the handoff target agent/profile in thread UI |
+| Prediction snooze | Per-language scopes exist; no timed pause | `edit_predictions_snoozed_until` setting + palette toggle |
+
+Already parked above and unchanged by the audit: voice (provider fork), validation
+diagnostics (no local publisher plumbing), prompt-file `${...}` variables, global
+`~/.copilot/skills`.
+
 ## Copilot in VS Code vs Kizra
 
 Present today, no work: ghost-text completions + Next Edit Suggestions + tab-jump/partial accept
