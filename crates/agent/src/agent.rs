@@ -41,7 +41,8 @@ use agent_skills::{
     AGENTS_DIR_NAME, MAX_SKILL_DESCRIPTIONS_SIZE, MAX_SKILL_FILE_SIZE, ProjectSkillGroup,
     SKILL_FILE_NAME, Skill, SkillIndex, SkillLoadError, SkillLoadWarning, SkillScopeId,
     SkillSource, SkillSummary, builtin_skills, global_skills_dir, load_skills_from_directory,
-    parse_skill_frontmatter, project_skills_relative_path, read_skill_body_from_content,
+    parse_prompt_file, parse_skill_frontmatter, project_skills_relative_path,
+    read_prompt_body_from_content, read_skill_body_from_content,
 };
 use anyhow::{Context as _, Result, anyhow};
 use chrono::{DateTime, Utc};
@@ -187,6 +188,45 @@ impl From<&Skill> for NativeAvailableSkill {
 }
 
 pub const COMPACT_COMMAND_NAME: &str = "compact";
+pub const EXPLAIN_COMMAND_NAME: &str = "explain";
+pub const FIX_COMMAND_NAME: &str = "fix";
+pub const TESTS_COMMAND_NAME: &str = "tests";
+
+/// Expands a builtin slash prompt (`/explain`, `/fix`, `/tests`) into the
+/// instruction sent to the model, appending the typed argument as a focus
+/// line when non-empty. Returns `None` for any other command name.
+pub fn builtin_prompt_instruction(name: &str, argument: &str) -> Option<String> {
+    let base = match name {
+        EXPLAIN_COMMAND_NAME => "Explain the code this refers to (the current selection or context attached to this message; if none is attached, the most relevant code discussed above). Cover what it does, why it exists, and any important caveats. Be concise and specific.",
+        FIX_COMMAND_NAME => "Find and fix the bug or problem this refers to (the current selection, the error or diagnostics attached, or the most relevant recent code discussed above). Make the smallest correct change, then explain what was wrong and what you changed.",
+        TESTS_COMMAND_NAME => "Write tests for the code this refers to (the current selection or context attached; if none, the most relevant code discussed above). Follow the testing patterns already used in this project, and cover the main cases plus important edge cases.",
+        _ => return None,
+    };
+    let argument = argument.trim();
+    if argument.is_empty() {
+        Some(base.to_string())
+    } else {
+        Some(format!("{base}\n\nFocus on: {argument}"))
+    }
+}
+
+/// Replaces the text of the first text block with `text`, preserving that
+/// block's other fields (annotations, meta); inserts a new text block when
+/// the content has none.
+fn rewrite_first_text_block(
+    mut content: Vec<acp_v2::ContentBlock>,
+    text: String,
+) -> Vec<acp_v2::ContentBlock> {
+    if let Some(acp_v2::ContentBlock::Text(text_content)) = content.first_mut() {
+        text_content.text = text;
+    } else {
+        content.insert(
+            0,
+            acp_v2::ContentBlock::Text(acp_v2::TextContent::new(text)),
+        );
+    }
+    content
+}
 
 /// Returns the set of MCP prompt names that must be server-qualified
 /// (`/<server>.<name>`) to stay unambiguous in the slash-command popup: names
@@ -287,6 +327,24 @@ impl NativeRetryAction {
         if let Some(parsed_command) = Command::parse(&content) {
             if parsed_command.is_unqualified(COMPACT_COMMAND_NAME) {
                 return Self::Compact;
+            }
+
+            if kizra_fork::slash_prompts::enabled(cx) {
+                let instruction = [
+                    EXPLAIN_COMMAND_NAME,
+                    FIX_COMMAND_NAME,
+                    TESTS_COMMAND_NAME,
+                ]
+                .iter()
+                .find_map(|name| {
+                    parsed_command
+                        .is_unqualified(name)
+                        .then(|| builtin_prompt_instruction(name, parsed_command.arg_value))
+                        .flatten()
+                });
+                if let Some(instruction) = instruction {
+                    return Self::Prompt(rewrite_first_text_block(content, instruction));
+                }
             }
 
             // Skill scope qualifiers (`/:<name>` and
@@ -605,6 +663,56 @@ static SKILLS_PREFIX: LazyLock<Option<Arc<RelPath>>> = LazyLock::new(|| {
         .map(|path| path.into_arc())
 });
 
+static GITHUB_SKILLS_PREFIX: LazyLock<Option<Arc<RelPath>>> = LazyLock::new(|| {
+    RelPath::from_unix_str(".github/skills")
+        .ok()
+        .map(|path| path.into_arc())
+});
+
+static COPILOT_SKILLS_PREFIX: LazyLock<Option<Arc<RelPath>>> = LazyLock::new(|| {
+    RelPath::from_unix_str(".copilot/skills")
+        .ok()
+        .map(|path| path.into_arc())
+});
+
+/// Project skill directory prefixes to scan, in precedence order:
+/// `.agents/skills` always, plus the fork's `.copilot/skills` and
+/// `.github/skills` when `extra_dirs_enabled` (the `skills_dirs` toggle)
+/// is on. Global `~/.copilot/skills` is deliberately not included.
+fn skill_prefixes(extra_dirs_enabled: bool) -> Vec<&'static Arc<RelPath>> {
+    let mut prefixes = Vec::new();
+    if let Some(skills_prefix) = SKILLS_PREFIX.as_ref() {
+        prefixes.push(skills_prefix);
+    }
+    if extra_dirs_enabled {
+        if let Some(copilot_skills_prefix) = COPILOT_SKILLS_PREFIX.as_ref() {
+            prefixes.push(copilot_skills_prefix);
+        }
+        if let Some(github_skills_prefix) = GITHUB_SKILLS_PREFIX.as_ref() {
+            prefixes.push(github_skills_prefix);
+        }
+    }
+    prefixes
+}
+
+static PROMPT_FILES_PREFIX: LazyLock<Option<Arc<RelPath>>> = LazyLock::new(|| {
+    RelPath::from_unix_str(".github/prompts")
+        .ok()
+        .map(|path| path.into_arc())
+});
+
+static GITHUB_AGENTS_PREFIX: LazyLock<Option<Arc<RelPath>>> = LazyLock::new(|| {
+    RelPath::from_unix_str(".github/agents")
+        .ok()
+        .map(|path| path.into_arc())
+});
+
+static CHATMODES_PREFIX: LazyLock<Option<Arc<RelPath>>> = LazyLock::new(|| {
+    RelPath::from_unix_str(".github/chatmodes")
+        .ok()
+        .map(|path| path.into_arc())
+});
+
 struct ProjectSkillFile {
     relative_path: Arc<RelPath>,
     display_path: PathBuf,
@@ -635,55 +743,73 @@ async fn expand_project_skills_directories(
     worktree: &Entity<Worktree>,
     cx: &mut AsyncApp,
 ) -> Result<()> {
-    let agents_dir = RelPath::from_unix_str(AGENTS_DIR_NAME)?;
-    let Some(skills_prefix) = SKILLS_PREFIX.as_ref() else {
-        return Ok(());
-    };
+    if let Some(prompts_prefix) = PROMPT_FILES_PREFIX.as_ref() {
+        expand_worktree_directory(worktree, prompts_prefix, cx).await?;
+    }
 
-    expand_worktree_directory(worktree, agents_dir, cx).await?;
-    expand_worktree_directory(worktree, skills_prefix, cx).await?;
+    if let Some(agents_prefix) = GITHUB_AGENTS_PREFIX.as_ref() {
+        expand_worktree_directory(worktree, agents_prefix, cx).await?;
+    }
 
-    let skill_dirs = worktree.update(cx, |worktree, _cx| {
-        worktree
-            .child_entries(skills_prefix)
-            .filter(|entry| entry.is_dir())
-            .map(|entry| entry.path.clone())
-            .collect::<Vec<_>>()
-    });
-    for skill_dir in skill_dirs {
-        expand_worktree_directory(worktree, &skill_dir, cx).await?;
+    if let Some(chatmodes_prefix) = CHATMODES_PREFIX.as_ref() {
+        expand_worktree_directory(worktree, chatmodes_prefix, cx).await?;
+    }
+
+    // Expand every candidate prefix unconditionally: this only populates
+    // worktree scan entries, and callers already restrict it to trusted
+    // worktrees. Gating happens at file collection in
+    // `project_skill_files_from_worktree`, so flipping the toggle does not
+    // need a rescan to take effect.
+    for skills_prefix in skill_prefixes(true) {
+        if let Some(parent_dir) = skills_prefix.parent() {
+            expand_worktree_directory(worktree, parent_dir, cx).await?;
+        }
+        expand_worktree_directory(worktree, skills_prefix, cx).await?;
+
+        let skill_dirs = worktree.update(cx, |worktree, _cx| {
+            worktree
+                .child_entries(skills_prefix)
+                .filter(|entry| entry.is_dir())
+                .map(|entry| entry.path.clone())
+                .collect::<Vec<_>>()
+        });
+        for skill_dir in skill_dirs {
+            expand_worktree_directory(worktree, &skill_dir, cx).await?;
+        }
     }
 
     Ok(())
 }
 
-fn project_skill_files_from_worktree(worktree: &Worktree) -> Vec<ProjectSkillFile> {
-    let Some(skills_prefix) = SKILLS_PREFIX.as_ref() else {
-        return Vec::new();
-    };
+fn project_skill_files_from_worktree(
+    worktree: &Worktree,
+    extra_dirs_enabled: bool,
+) -> Vec<ProjectSkillFile> {
     let Ok(skill_file_name) = RelPath::from_unix_str(SKILL_FILE_NAME) else {
         return Vec::new();
     };
 
     let mut skill_files = Vec::new();
-    for skill_dir in worktree.child_entries(skills_prefix) {
-        if !skill_dir.is_dir() {
-            continue;
-        }
+    for skills_prefix in skill_prefixes(extra_dirs_enabled) {
+        for skill_dir in worktree.child_entries(skills_prefix) {
+            if !skill_dir.is_dir() {
+                continue;
+            }
 
-        let relative_path = skill_dir.path.join(skill_file_name);
-        let Some(skill_file) = worktree.entry_for_path(&relative_path) else {
-            continue;
-        };
-        if !skill_file.is_file() || skill_file.is_fifo {
-            continue;
-        }
+            let relative_path = skill_dir.path.join(skill_file_name);
+            let Some(skill_file) = worktree.entry_for_path(&relative_path) else {
+                continue;
+            };
+            if !skill_file.is_file() || skill_file.is_fifo {
+                continue;
+            }
 
-        skill_files.push(ProjectSkillFile {
-            display_path: worktree.absolutize(&relative_path),
-            relative_path: relative_path.into(),
-            size: skill_file.size,
-        });
+            skill_files.push(ProjectSkillFile {
+                display_path: worktree.absolutize(&relative_path),
+                relative_path: relative_path.into(),
+                size: skill_file.size,
+            });
+        }
     }
 
     skill_files.sort_by(|a, b| {
@@ -692,6 +818,64 @@ fn project_skill_files_from_worktree(worktree: &Worktree) -> Vec<ProjectSkillFil
             .cmp(b.relative_path.as_unix_str())
     });
     skill_files
+}
+
+fn custom_agent_files_from_worktree(worktree: &Worktree) -> Vec<ProjectSkillFile> {
+    let mut files = Vec::new();
+    for (prefix, suffix) in [
+        (GITHUB_AGENTS_PREFIX.as_ref(), ".agent.md"),
+        (CHATMODES_PREFIX.as_ref(), ".chatmode.md"),
+    ] {
+        let Some(prefix) = prefix else { continue };
+        for entry in worktree.child_entries(prefix) {
+            if !entry.is_file() || entry.is_fifo {
+                continue;
+            }
+            if !entry.path.as_unix_str().ends_with(suffix) {
+                continue;
+            }
+            files.push(ProjectSkillFile {
+                display_path: worktree.absolutize(&entry.path),
+                relative_path: entry.path.clone(),
+                size: entry.size,
+            });
+        }
+    }
+
+    files.sort_by(|a, b| {
+        a.relative_path
+            .as_unix_str()
+            .cmp(b.relative_path.as_unix_str())
+    });
+    files
+}
+
+fn prompt_files_from_worktree(worktree: &Worktree) -> Vec<ProjectSkillFile> {
+    let Some(prompts_prefix) = PROMPT_FILES_PREFIX.as_ref() else {
+        return Vec::new();
+    };
+
+    let mut prompt_files = Vec::new();
+    for entry in worktree.child_entries(prompts_prefix) {
+        if !entry.is_file() || entry.is_fifo {
+            continue;
+        }
+        if !entry.path.as_unix_str().ends_with(".prompt.md") {
+            continue;
+        }
+        prompt_files.push(ProjectSkillFile {
+            display_path: worktree.absolutize(&entry.path),
+            relative_path: entry.path.clone(),
+            size: entry.size,
+        });
+    }
+
+    prompt_files.sort_by(|a, b| {
+        a.relative_path
+            .as_unix_str()
+            .cmp(b.relative_path.as_unix_str())
+    });
+    prompt_files
 }
 
 impl NativeAgent {
@@ -1272,12 +1456,86 @@ impl NativeAgent {
                 })
                 .collect::<Vec<_>>();
 
+            let prompt_files_enabled = kizra_fork::prompt_files::enabled(cx);
+            let copilotignore_enabled = kizra_fork::copilotignore::enabled(cx);
+            let skills_dirs_enabled = kizra_fork::skills_dirs::enabled(cx);
+            let custom_agents_enabled = kizra_fork::custom_agents::enabled(cx);
+            let copilotignore_fs = fs.clone();
             cx.spawn(async move |cx| {
                 let mut project_skills_results = Vec::new();
                 for (worktree, worktree_id, worktree_root_name, scan_complete) in trusted_worktrees
                 {
                     if let Some(scan_complete) = scan_complete {
                         scan_complete.await;
+                    }
+                    if copilotignore_enabled {
+                        let worktree_root = worktree.update(cx, |worktree, _cx| {
+                            (*worktree.abs_path()).to_path_buf()
+                        });
+                        let ignore_path = worktree_root.join(".copilotignore");
+                        match copilotignore_fs.metadata(&ignore_path).await {
+                            Ok(Some(metadata))
+                                if kizra_fork::copilotignore::is_within_size_cap(metadata.len) =>
+                            {
+                                match copilotignore_fs.load(&ignore_path).await {
+                                    Ok(content) => {
+                                        let patterns =
+                                            kizra_fork::copilotignore::parse_patterns(&content);
+                                        cx.update(|cx| {
+                                            kizra_fork::copilotignore::register_worktree(
+                                                cx,
+                                                worktree_root.clone(),
+                                                patterns,
+                                            )
+                                        });
+                                    }
+                                    Err(error) => {
+                                        log::warn!(
+                                            "kizra-fork: failed to read {}: {error}",
+                                            ignore_path.display()
+                                        );
+                                        cx.update(|cx| {
+                                            kizra_fork::copilotignore::unregister_worktree(
+                                                cx,
+                                                &worktree_root,
+                                            )
+                                        });
+                                    }
+                                }
+                            }
+                            Ok(Some(_)) => {
+                                log::warn!(
+                                    "kizra-fork: {} exceeds the .copilotignore size cap; ignoring it",
+                                    ignore_path.display()
+                                );
+                                cx.update(|cx| {
+                                    kizra_fork::copilotignore::unregister_worktree(
+                                        cx,
+                                        &worktree_root,
+                                    )
+                                });
+                            }
+                            Ok(None) => {
+                                cx.update(|cx| {
+                                    kizra_fork::copilotignore::unregister_worktree(
+                                        cx,
+                                        &worktree_root,
+                                    )
+                                });
+                            }
+                            Err(error) => {
+                                log::warn!(
+                                    "kizra-fork: failed to stat {}: {error}",
+                                    ignore_path.display()
+                                );
+                                cx.update(|cx| {
+                                    kizra_fork::copilotignore::unregister_worktree(
+                                        cx,
+                                        &worktree_root,
+                                    )
+                                });
+                            }
+                        }
                     }
                     if let Err(error) = expand_project_skills_directories(&worktree, cx).await {
                         project_skills_results.push(vec![Err(SkillLoadError {
@@ -1288,7 +1546,7 @@ impl NativeAgent {
                     }
 
                     let skill_files = worktree.update(cx, |worktree, _cx| {
-                        project_skill_files_from_worktree(worktree)
+                        project_skill_files_from_worktree(worktree, skills_dirs_enabled)
                     });
                     let source = SkillSource::ProjectLocal {
                         worktree_id: SkillScopeId(worktree_id.to_usize()),
@@ -1342,7 +1600,158 @@ impl NativeAgent {
                             }),
                         );
                     }
-                    project_skills_results.push(worktree_results);
+                    if prompt_files_enabled {
+                        let prompt_files = worktree
+                            .update(cx, |worktree, _cx| prompt_files_from_worktree(worktree));
+                        for prompt_file in prompt_files {
+                            if prompt_file.size > MAX_SKILL_FILE_SIZE as u64 {
+                                worktree_results.push(Err(SkillLoadError {
+                                    path: prompt_file.display_path.clone(),
+                                    message: format!(
+                                        "Prompt file exceeds maximum size of {}KB",
+                                        MAX_SKILL_FILE_SIZE / 1024
+                                    ),
+                                }));
+                                continue;
+                            }
+
+                            let buffer = match project
+                                .update(cx, |project, cx| {
+                                    project.open_buffer(
+                                        (worktree_id, prompt_file.relative_path.clone()),
+                                        cx,
+                                    )
+                                })
+                                .await
+                            {
+                                Ok(buffer) => buffer,
+                                Err(error) => {
+                                    worktree_results.push(Err(SkillLoadError {
+                                        path: prompt_file.display_path.clone(),
+                                        message: format!("Failed to read file: {}", error),
+                                    }));
+                                    continue;
+                                }
+                            };
+
+                            let content = cx.update(|cx| {
+                                buffer.read(cx).as_text_snapshot().as_rope().to_string()
+                            });
+
+                            worktree_results.push(parse_prompt_file(
+                                &prompt_file.display_path,
+                                &content,
+                                source.clone(),
+                            ));
+                        }
+                    }
+                    let mut worktree_custom_agent_profiles: Vec<(
+                        agent_settings::AgentProfileId,
+                        agent_settings::FileAgentProfile,
+                    )> = Vec::new();
+                    if custom_agents_enabled {
+                        let agent_files = worktree
+                            .update(cx, |worktree, _cx| custom_agent_files_from_worktree(worktree));
+                        for agent_file in agent_files {
+                            if agent_file.size
+                                > agent_settings::MAX_AGENT_FILE_BYTES as u64
+                            {
+                                log::warn!(
+                                    "kizra-fork: custom agent file {} exceeds the size cap; skipping it",
+                                    agent_file.display_path.display()
+                                );
+                                continue;
+                            }
+
+                            let buffer = match project
+                                .update(cx, |project, cx| {
+                                    project.open_buffer(
+                                        (worktree_id, agent_file.relative_path.clone()),
+                                        cx,
+                                    )
+                                })
+                                .await
+                            {
+                                Ok(buffer) => buffer,
+                                Err(error) => {
+                                    log::warn!(
+                                        "kizra-fork: failed to read custom agent file {}: {error}",
+                                        agent_file.display_path.display()
+                                    );
+                                    continue;
+                                }
+                            };
+
+                            let content = cx.update(|cx| {
+                                buffer.read(cx).as_text_snapshot().as_rope().to_string()
+                            });
+                            let fallback_name = agent_file
+                                .relative_path
+                                .as_unix_str()
+                                .rsplit('/')
+                                .next()
+                                .unwrap_or("")
+                                .to_string();
+                            match agent_settings::parse_agent_file(&content, &fallback_name) {
+                                Some(parsed) => worktree_custom_agent_profiles.push(parsed),
+                                None => {
+                                    log::warn!(
+                                        "kizra-fork: skipping unparsable or oversized custom agent file {}",
+                                        agent_file.display_path.display()
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    // A prompt file that shares a name with a real skill from
+                    // the same worktree loses: drop the prompt-file entry so
+                    // the slash command resolves to the skill.
+                    {
+                        let is_prompt_skill = |skill: &Skill| {
+                            skill
+                                .skill_file_path
+                                .file_name()
+                                .is_some_and(|file_name| {
+                                    file_name.to_string_lossy().ends_with(".prompt.md")
+                                })
+                        };
+                        let real_skill_names: Vec<String> = worktree_results
+                            .iter()
+                            .filter_map(|result| result.as_ref().ok())
+                            .filter(|skill| !is_prompt_skill(skill))
+                            .map(|skill| skill.name.clone())
+                            .collect();
+                        let mut worktree_results = worktree_results;
+                        worktree_results.retain(|result| match result {
+                            Ok(skill)
+                                if is_prompt_skill(skill)
+                                    && real_skill_names.contains(&skill.name) =>
+                            {
+                                log::warn!(
+                                    "kizra-fork: dropping prompt file {} because a skill named `{}` already exists in the same worktree",
+                                    skill.skill_file_path.display(),
+                                    skill.name
+                                );
+                                false
+                            }
+                            _ => true,
+                        });
+                        project_skills_results.push(worktree_results);
+                    }
+                    // Register this worktree's file profiles under its own
+                    // roots so they never resolve in another project.
+                    {
+                        let worktree_root = worktree.update(cx, |worktree, _cx| {
+                            (*worktree.abs_path()).to_path_buf()
+                        });
+                        cx.update(|cx| {
+                            agent_settings::set_file_agents_for_roots(
+                                cx,
+                                vec![worktree_root],
+                                worktree_custom_agent_profiles,
+                            )
+                        });
+                    }
                 }
                 project_skills_results
             })
@@ -1729,13 +2138,52 @@ impl NativeAgent {
             )),
         );
 
+        let slash_prompts_enabled = kizra_fork::slash_prompts::enabled(cx);
+        let builtin_commands: Vec<acp_v2::AvailableCommand> = if slash_prompts_enabled {
+            [
+                (
+                    EXPLAIN_COMMAND_NAME,
+                    "Explain the selected or attached code",
+                ),
+                (
+                    FIX_COMMAND_NAME,
+                    "Fix the bug or problem in the selected or attached code",
+                ),
+                (
+                    TESTS_COMMAND_NAME,
+                    "Write tests for the selected or attached code",
+                ),
+            ]
+            .into_iter()
+            .map(|(name, description)| {
+                acp_v2::AvailableCommand::Command(
+                    acp_v2::Command::new(name, description).meta(
+                        acp_thread::meta_with_command_category(
+                            acp_thread::CommandCategory::Native,
+                        ),
+                    ),
+                )
+            })
+            .collect()
+        } else {
+            Vec::new()
+        };
+
         let registry = state.context_server_registry.read(cx);
 
         // Reserve the built-in command name so a same-named MCP prompt is
         // force-prefixed (`/<server>.compact`) and stays reachable: an
         // unqualified `/compact` always routes to the native command.
+        let mut reserved_names = vec![COMPACT_COMMAND_NAME];
+        if slash_prompts_enabled {
+            reserved_names.extend([
+                EXPLAIN_COMMAND_NAME,
+                FIX_COMMAND_NAME,
+                TESTS_COMMAND_NAME,
+            ]);
+        }
         let ambiguous_prompt_names = ambiguous_mcp_prompt_names(
-            [COMPACT_COMMAND_NAME],
+            reserved_names,
             registry.prompts().map(|p| p.prompt.name.as_str()),
         );
 
@@ -1774,6 +2222,7 @@ impl NativeAgent {
         });
 
         std::iter::once(compact_command)
+            .chain(builtin_commands)
             .chain(mcp_commands)
             .collect()
     }
@@ -4272,6 +4721,10 @@ pub fn skill_body_resolver_for_project(
     move |skill, cx| match skill.source.clone() {
         SkillSource::ProjectLocal { worktree_id, .. } => {
             let project = project.clone();
+            let is_prompt_file = skill
+                .skill_file_path
+                .file_name()
+                .is_some_and(|file_name| file_name.to_string_lossy().ends_with(".prompt.md"));
             cx.spawn(async move |cx| {
                 let worktree_id = WorktreeId::from_usize(worktree_id.0);
                 let worktree = project
@@ -4308,7 +4761,15 @@ pub fn skill_body_resolver_for_project(
                     anyhow::Ok(buffer.read(cx).as_text_snapshot().as_rope().to_string())
                 })?;
 
-                read_skill_body_from_content(&skill.skill_file_path, &content).map_err(Into::into)
+                if is_prompt_file {
+                    read_prompt_body_from_content(&content).map_err(|error| {
+                        anyhow::Error::new(error)
+                            .context("failed to read prompt file body")
+                    })
+                } else {
+                    read_skill_body_from_content(&skill.skill_file_path, &content)
+                        .map_err(Into::into)
+                }
             })
         }
         SkillSource::Global
@@ -6089,15 +6550,44 @@ mod internal_tests {
 
             assert_eq!(
                 commands,
-                &[acp_v2::AvailableCommand::Command(
-                    acp_v2::Command::new(
-                        COMPACT_COMMAND_NAME,
-                        "Summarize the conversation so far to free up context",
-                    )
-                    .meta(acp_thread::meta_with_command_category(
-                        acp_thread::CommandCategory::Native,
-                    ))
-                )],
+                &[
+                    acp_v2::AvailableCommand::Command(
+                        acp_v2::Command::new(
+                            COMPACT_COMMAND_NAME,
+                            "Summarize the conversation so far to free up context",
+                        )
+                        .meta(acp_thread::meta_with_command_category(
+                            acp_thread::CommandCategory::Native,
+                        ))
+                    ),
+                    acp_v2::AvailableCommand::Command(
+                        acp_v2::Command::new(
+                            EXPLAIN_COMMAND_NAME,
+                            "Explain the selected or attached code",
+                        )
+                        .meta(acp_thread::meta_with_command_category(
+                            acp_thread::CommandCategory::Native,
+                        ))
+                    ),
+                    acp_v2::AvailableCommand::Command(
+                        acp_v2::Command::new(
+                            FIX_COMMAND_NAME,
+                            "Fix the bug or problem in the selected or attached code",
+                        )
+                        .meta(acp_thread::meta_with_command_category(
+                            acp_thread::CommandCategory::Native,
+                        ))
+                    ),
+                    acp_v2::AvailableCommand::Command(
+                        acp_v2::Command::new(
+                            TESTS_COMMAND_NAME,
+                            "Write tests for the selected or attached code",
+                        )
+                        .meta(acp_thread::meta_with_command_category(
+                            acp_thread::CommandCategory::Native,
+                        ))
+                    ),
+                ],
             );
         });
     }
@@ -6915,6 +7405,64 @@ mod internal_tests {
         assert_eq!(skill_qualified.prompt_name, "compact");
         assert_eq!(skill_qualified.skill_scope, Some(""));
         assert!(!skill_qualified.is_unqualified("compact"));
+    }
+
+    #[test]
+    fn test_builtin_prompt_instruction_expands_each_command() {
+        assert_eq!(
+            builtin_prompt_instruction(EXPLAIN_COMMAND_NAME, ""),
+            Some(
+                "Explain the code this refers to (the current selection or context attached to this message; if none is attached, the most relevant code discussed above). Cover what it does, why it exists, and any important caveats. Be concise and specific."
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            builtin_prompt_instruction(FIX_COMMAND_NAME, ""),
+            Some(
+                "Find and fix the bug or problem this refers to (the current selection, the error or diagnostics attached, or the most relevant recent code discussed above). Make the smallest correct change, then explain what was wrong and what you changed."
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            builtin_prompt_instruction(TESTS_COMMAND_NAME, ""),
+            Some(
+                "Write tests for the code this refers to (the current selection or context attached; if none, the most relevant code discussed above). Follow the testing patterns already used in this project, and cover the main cases plus important edge cases."
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn test_builtin_prompt_instruction_appends_trimmed_argument() {
+        let explain = builtin_prompt_instruction(EXPLAIN_COMMAND_NAME, "  foo bar  ").unwrap();
+        assert!(explain.ends_with("\n\nFocus on: foo bar"), "{explain}");
+
+        // Whitespace-only argument adds no suffix.
+        assert_eq!(
+            builtin_prompt_instruction(FIX_COMMAND_NAME, "   "),
+            builtin_prompt_instruction(FIX_COMMAND_NAME, "")
+        );
+        assert_eq!(
+            builtin_prompt_instruction(TESTS_COMMAND_NAME, "  "),
+            builtin_prompt_instruction(TESTS_COMMAND_NAME, "")
+        );
+    }
+
+    #[test]
+    fn test_builtin_prompt_instruction_rejects_unknown_names() {
+        assert_eq!(builtin_prompt_instruction("compact", ""), None);
+        assert_eq!(builtin_prompt_instruction("unknown", "arg"), None);
+        assert_eq!(builtin_prompt_instruction("", ""), None);
+    }
+
+    #[test]
+    fn test_explain_command_parse_carries_argument() {
+        let blocks = [acp_v2::ContentBlock::from("/explain foo bar")];
+        let parsed = Command::parse(&blocks).unwrap();
+        assert_eq!(parsed.prompt_name, "explain");
+        assert_eq!(parsed.arg_value, "foo bar");
+        assert!(parsed.is_unqualified(EXPLAIN_COMMAND_NAME));
+        assert!(parsed.is_unqualified("explain"));
     }
 
     #[test]
@@ -8307,6 +8855,58 @@ mod internal_tests {
             assert!(
                 skill_names.contains(&"my-skill"),
                 "trusted skill should appear in available skills: {skill_names:?}"
+            );
+        });
+    }
+
+    /// Skills under `.github/skills` and `.copilot/skills` load as
+    /// project-local skills in a trusted worktree (the fork's skills_dirs
+    /// toggle defaults on when its global is absent, as in tests). The
+    /// disabled case is covered by `test_skill_prefixes_gate_extra_dirs`,
+    /// which exercises the same gate the collector uses.
+    #[gpui::test]
+    async fn test_extra_project_skill_dirs_load_when_trusted(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/project",
+            json!({
+                ".github": {
+                    "skills": {
+                        "gh-skill": {
+                            "SKILL.md": "---\nname: gh-skill\ndescription: GitHub skills dir skill\n---\n\nbody"
+                        }
+                    }
+                },
+                ".copilot": {
+                    "skills": {
+                        "copilot-skill": {
+                            "SKILL.md": "---\nname: copilot-skill\ndescription: Copilot skills dir skill\n---\n\nbody"
+                        }
+                    }
+                }
+            }),
+        )
+        .await;
+
+        let (agent, project, _worktree_id, _acp_thread) =
+            open_trusted_project_skills(cx, fs.clone(), "/project").await;
+        let project_id = project.entity_id();
+
+        agent.read_with(cx, |agent, _cx| {
+            let state = agent.projects.get(&project_id).unwrap();
+            let user = user_skills(&state.skills);
+            let names: Vec<&str> = user.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(
+                names,
+                vec!["copilot-skill", "gh-skill"],
+                "extra skills dirs should load in sorted-path order: {names:?}"
+            );
+            assert!(
+                user.iter()
+                    .all(|skill| matches!(skill.source, SkillSource::ProjectLocal { .. })),
+                "extra-dir skills must be ProjectLocal: {:?}",
+                user.iter().map(|s| &s.source).collect::<Vec<_>>()
             );
         });
     }
@@ -10864,6 +11464,21 @@ mod internal_tests {
 
             LanguageModelRegistry::test(cx)
         })
+    }
+
+    #[test]
+    fn test_skill_prefixes_gate_extra_dirs() {
+        let prefix_paths = |extra_dirs_enabled: bool| {
+            skill_prefixes(extra_dirs_enabled)
+                .iter()
+                .map(|prefix| prefix.as_unix_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(prefix_paths(false), vec![".agents/skills"]);
+        assert_eq!(
+            prefix_paths(true),
+            vec![".agents/skills", ".copilot/skills", ".github/skills"]
+        );
     }
 
     #[test]

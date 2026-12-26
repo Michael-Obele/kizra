@@ -8,12 +8,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const FORK_CONFIG_FILE: &str = "kizra-fork.json";
 const MAX_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
 const FORK_CONFIG_BACKUP_FILE: &str = "kizra-fork.json.corrupt";
-const KNOWN_TOGGLE_KEYS: [&str; 5] = [
+const KNOWN_TOGGLE_KEYS: [&str; 13] = [
     "permissions_presets_enabled",
     "markdown_preview_parity_enabled",
     "markdown_in_tab_preview_enabled",
     "vscode_extensions_enabled",
     "new_thread_split_button_enabled",
+    "chat_sticky_scroll_enabled",
+    "chat_slash_prompts_enabled",
+    "chat_prompt_files_enabled",
+    "chat_copilotignore_enabled",
+    "chat_skills_dirs_enabled",
+    "chat_vscode_import_enabled",
+    "chat_custom_agents_enabled",
+    "chat_participants_enabled",
 ];
 
 static CONFIG_WRITE_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -354,6 +362,15 @@ mod tests {
     #[test]
     fn test_wrong_typed_known_toggle_disables_every_toggle() {
         assert!(KNOWN_TOGGLE_KEYS.contains(&"markdown_in_tab_preview_enabled"));
+        assert!(KNOWN_TOGGLE_KEYS.contains(&"chat_sticky_scroll_enabled"));
+        assert!(KNOWN_TOGGLE_KEYS.contains(&"chat_slash_prompts_enabled"));
+        assert!(KNOWN_TOGGLE_KEYS.contains(&"chat_prompt_files_enabled"));
+        assert!(KNOWN_TOGGLE_KEYS.contains(&"chat_copilotignore_enabled"));
+        assert!(KNOWN_TOGGLE_KEYS.contains(&"chat_skills_dirs_enabled"));
+        assert!(KNOWN_TOGGLE_KEYS.contains(&"chat_vscode_import_enabled"));
+        assert!(KNOWN_TOGGLE_KEYS.contains(&"chat_custom_agents_enabled"));
+        assert!(KNOWN_TOGGLE_KEYS.contains(&"chat_participants_enabled"));
+        assert_eq!(KNOWN_TOGGLE_KEYS.len(), 13);
         let contents = r#"{"permissions_presets_enabled": "false"}"#;
         for key in KNOWN_TOGGLE_KEYS {
             assert!(!parse_bool(contents, key), "{key} should fail closed");

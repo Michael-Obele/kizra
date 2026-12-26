@@ -7780,7 +7780,62 @@ fn sandbox_network_rows(network: &SandboxNetPolicy) -> Vec<SandboxRow> {
     }
 }
 
+/// Fork seam: the last user prompt scrolled above `first_visible_ix`, for the
+/// sticky prompt bar. Returns `None` when a prompt is the first visible entry
+/// (it is already at the top) or no prompt with text sits above it.
+fn sticky_prompt_for_entries(
+    entries: &[AgentThreadEntry],
+    first_visible_ix: usize,
+) -> Option<(usize, String)> {
+    if matches!(
+        entries.get(first_visible_ix),
+        Some(AgentThreadEntry::UserMessage(_))
+    ) {
+        return None;
+    }
+    for entry_ix in (0..first_visible_ix.min(entries.len())).rev() {
+        let Some(AgentThreadEntry::UserMessage(message)) = entries.get(entry_ix) else {
+            continue;
+        };
+        let text = message
+            .content
+            .source_blocks()
+            .iter()
+            .filter_map(|block| match block {
+                acp_v2::ContentBlock::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            })
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.is_empty() {
+            continue;
+        }
+        let text = if text.chars().count() > 500 {
+            let mut truncated: String = text.chars().take(500).collect();
+            truncated.push('…');
+            truncated
+        } else {
+            text
+        };
+        return Some((entry_ix, text));
+    }
+    None
+}
+
 impl ThreadView {
+    fn sticky_prompt_text(&self, cx: &App) -> Option<SharedString> {
+        if !kizra_fork::chat_sticky::enabled(cx) {
+            return None;
+        }
+        let first_visible_ix = self.list_state.logical_scroll_top().item_ix;
+        let entries = self.thread.read(cx).entries();
+        sticky_prompt_for_entries(entries, first_visible_ix)
+            .map(|(_, text)| SharedString::from(text))
+    }
+
     fn render_entries(&mut self, cx: &mut Context<Self>) -> List {
         let max_content_width = AgentSettings::get_global(cx).max_content_width;
         let centered_container = move |content: AnyElement| {
@@ -14410,9 +14465,34 @@ impl Render for ThreadView {
             })
             .map(|this| {
                 if has_messages {
+                    let sticky_prompt = self.sticky_prompt_text(cx);
                     this.flex_1()
                         .size_full()
-                        .child(self.render_entries(cx))
+                        .child(
+                            v_flex()
+                                .relative()
+                                .flex_1()
+                                .size_full()
+                                .child(self.render_entries(cx))
+                                .when_some(sticky_prompt, |this, text| {
+                                    this.child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .left_0()
+                                            .right_0()
+                                            .bg(cx.theme().colors().editor_background)
+                                            .border_b_1()
+                                            .border_color(cx.theme().colors().border)
+                                            .px_3()
+                                            .py_2()
+                                            .text_sm()
+                                            .text_color(cx.theme().colors().text)
+                                            .line_clamp(3)
+                                            .child(text),
+                                    )
+                                }),
+                        )
                         .vertical_scrollbar_for(&list_state, window, cx)
                         .into_any()
                 } else {
@@ -15013,6 +15093,7 @@ pub(crate) fn open_link(
                 cx.open_url(url.as_str());
             }
             MentionUri::Diagnostics { .. } => {}
+            MentionUri::Workspace | MentionUri::Terminal => {}
             MentionUri::TerminalSelection { .. } => {}
             MentionUri::GitDiff { .. } => {}
             MentionUri::MergeConflict { .. } => {}
@@ -16453,6 +16534,55 @@ mod tests {
                 editor.selections.newest::<Point>(&snapshot).head(),
                 Point::new(1, 0)
             );
+        });
+    }
+
+    #[gpui::test]
+    fn test_sticky_prompt_for_entries(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let language_registry =
+                Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
+            let user = |text: &str| {
+                AgentThreadEntry::UserMessage(acp_thread::UserMessage {
+                    identity: acp_thread::MessageIdentity::Legacy(None),
+                    meta: None,
+                    client_id: None,
+                    is_optimistic: false,
+                    content: MessageContent::new(
+                        acp_v2::ContentBlock::Text(acp_v2::TextContent::new(text)),
+                        &language_registry,
+                        PathStyle::local(),
+                        cx,
+                    ),
+                    indented: false,
+                })
+            };
+            let other = || AgentThreadEntry::Elicitation(ElicitationEntryId("x".into()));
+            let entries = vec![
+                user("first prompt"),
+                other(),
+                user("second\nprompt"),
+                other(),
+            ];
+
+            assert_eq!(sticky_prompt_for_entries(&entries, 0), None);
+            assert_eq!(
+                sticky_prompt_for_entries(&entries, 1),
+                Some((0, "first prompt".into()))
+            );
+            // A prompt as the first visible entry is already at the top.
+            assert_eq!(sticky_prompt_for_entries(&entries, 2), None);
+            assert_eq!(
+                sticky_prompt_for_entries(&entries, 3),
+                Some((2, "second prompt".into()))
+            );
+            assert_eq!(sticky_prompt_for_entries(&entries[1..2], 1), None);
+
+            let long = "é".repeat(600);
+            let entries = vec![user(&long), other()];
+            let (_, text) = sticky_prompt_for_entries(&entries, 1).expect("sticky prompt");
+            assert_eq!(text.chars().count(), 501);
+            assert!(text.ends_with('…'));
         });
     }
 }

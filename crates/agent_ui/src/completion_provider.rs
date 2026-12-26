@@ -167,6 +167,8 @@ pub(crate) enum PromptContextType {
     Diagnostics,
     BranchDiff,
     ContextServer,
+    Workspace,
+    Terminal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,6 +254,8 @@ impl TryFrom<&str> for PromptContextType {
             "diagnostics" => Ok(Self::Diagnostics),
             "diff" => Ok(Self::BranchDiff),
             "mcp" => Ok(Self::ContextServer),
+            "workspace" => Ok(Self::Workspace),
+            "terminal" => Ok(Self::Terminal),
             _ => Err(format!("Invalid context picker mode: {}", value)),
         }
     }
@@ -268,6 +272,8 @@ impl PromptContextType {
             Self::Diagnostics => "diagnostics",
             Self::BranchDiff => "branch diff",
             Self::ContextServer => "mcp",
+            Self::Workspace => "workspace",
+            Self::Terminal => "terminal",
         }
     }
 
@@ -281,6 +287,8 @@ impl PromptContextType {
             Self::Diagnostics => "Diagnostics",
             Self::BranchDiff => "Branch Diff",
             Self::ContextServer => "MCP Servers",
+            Self::Workspace => "Workspace",
+            Self::Terminal => "Terminal",
         }
     }
 
@@ -294,6 +302,8 @@ impl PromptContextType {
             Self::Diagnostics => IconName::Warning,
             Self::BranchDiff => IconName::GitBranch,
             Self::ContextServer => IconName::Server,
+            Self::Workspace => IconName::Folder,
+            Self::Terminal => IconName::Terminal,
         }
     }
 }
@@ -1037,6 +1047,44 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
         }
     }
 
+    fn build_participant_completion(
+        uri: MentionUri,
+        source_range: Range<Anchor>,
+        source: Arc<T>,
+        editor: WeakEntity<Editor>,
+        mention_set: WeakEntity<MentionSet>,
+        workspace: Entity<Workspace>,
+        cx: &mut App,
+    ) -> Completion {
+        let crease_text: SharedString = uri.name().into();
+        let new_text = format!("{} ", uri.as_link());
+        let new_text_len = new_text.len();
+        let icon_path = uri.icon_path(cx);
+        Completion {
+            replace_range: source_range.clone(),
+            new_text,
+            label: CodeLabel::plain(uri.name(), None),
+            documentation: None,
+            source: project::CompletionSource::Custom,
+            icon_path: Some(icon_path),
+            icon_color: None,
+            match_start: None,
+            snippet_deduplication_key: None,
+            insert_text_mode: None,
+            confirm: Some(confirm_completion_callback(
+                crease_text,
+                source_range.start,
+                new_text_len - 1,
+                uri,
+                source,
+                editor,
+                mention_set,
+                workspace,
+            )),
+            group: None,
+        }
+    }
+
     fn build_branch_diff_completion(
         base_ref: SharedString,
         source_range: Range<Anchor>,
@@ -1093,10 +1141,20 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
         // invocation.
         self.source.slash_autocomplete_invoked(cx);
 
+        // The builtin /explain, /fix and /tests prompts are gated by the
+        // fork toggle at execution time; when it is off, also hide them
+        // from the popup so a stale catalog cannot offer dead commands.
+        // Typing them while off keeps the existing behavior.
+        let slash_prompts_enabled = kizra_fork::slash_prompts::enabled(cx);
         let mut candidates = self
             .source
             .available_commands(cx)
             .into_iter()
+            .filter(|command| {
+                slash_prompts_enabled
+                    || !(command.category == Some(acp_thread::CommandCategory::Native)
+                        && matches!(command.name.as_ref(), "explain" | "fix" | "tests"))
+            })
             .map(SlashCompletionCandidate::Command)
             .collect::<Vec<_>>();
         candidates.extend(
@@ -1227,7 +1285,9 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
                 })
             }
 
-            Some(PromptContextType::Diagnostics) => Task::ready(Vec::new()),
+            Some(PromptContextType::Diagnostics)
+            | Some(PromptContextType::Workspace)
+            | Some(PromptContextType::Terminal) => Task::ready(Vec::new()),
 
             Some(PromptContextType::BranchDiff) => Task::ready(Vec::new()),
 
@@ -1495,6 +1555,11 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
             if summary.error_count > 0 || summary.warning_count > 0 {
                 entries.push(PromptContextEntry::Mode(PromptContextType::Diagnostics));
             }
+        }
+
+        if kizra_fork::chat_participants::enabled(cx) {
+            entries.push(PromptContextEntry::Mode(PromptContextType::Workspace));
+            entries.push(PromptContextEntry::Mode(PromptContextType::Terminal));
         }
 
         if self
@@ -1780,6 +1845,33 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
                 })
             }
             PromptCompletion::Mention(MentionCompletion { mode, argument, .. }) => {
+                if let Some(mode @ (PromptContextType::Workspace | PromptContextType::Terminal)) =
+                    mode
+                {
+                    if argument.is_some() || !kizra_fork::chat_participants::enabled(cx) {
+                        return Task::ready(Ok(Vec::new()));
+                    }
+
+                    let uri = match mode {
+                        PromptContextType::Workspace => MentionUri::Workspace,
+                        _ => MentionUri::Terminal,
+                    };
+                    let completions = vec![Self::build_participant_completion(
+                        uri,
+                        source_range.clone(),
+                        source.clone(),
+                        editor.clone(),
+                        mention_set.clone(),
+                        workspace.clone(),
+                        cx,
+                    )];
+                    return Task::ready(Ok(vec![CompletionResponse {
+                        completions,
+                        display_options: CompletionDisplayOptions::default(),
+                        is_incomplete: false,
+                    }]));
+                }
+
                 if let Some(PromptContextType::Diagnostics) = mode {
                     if argument.is_some() {
                         return Task::ready(Ok(Vec::new()));

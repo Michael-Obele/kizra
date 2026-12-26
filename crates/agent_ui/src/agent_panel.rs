@@ -4570,6 +4570,25 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // VS Code sessions import as archived references only; they have no
+        // ACP server to resume against, so refuse before unarchiving.
+        let is_vscode_stub = ThreadMetadataStore::try_global(cx)
+            .and_then(|store| {
+                store
+                    .read(cx)
+                    .entry(thread_id)
+                    .and_then(|metadata| metadata.session_id.clone())
+            })
+            .is_some_and(|session_id| session_id.0.starts_with("vscode:"));
+        if is_vscode_stub {
+            Self::show_deferred_toast(
+                &self.workspace,
+                "VS Code sessions are imported as archived references and cannot be resumed in Kizra.",
+                cx,
+            );
+            return;
+        }
+
         if let Some(store) = ThreadMetadataStore::try_global(cx) {
             store.update(cx, |store, cx| {
                 store.unarchive(thread_id, cx);

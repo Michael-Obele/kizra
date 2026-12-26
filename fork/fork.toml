@@ -23,7 +23,7 @@ upstream = "zed-industries/zed"
 "crates/zed/src/zed/open_listener.rs" = { owner = "identity", max_lines = 8, reason = "Fork identity, app-id, socket and scheme strings." }
 "crates/zed/src/zed/open_url_modal.rs" = { owner = "identity", max_lines = 1, reason = "Fork identity, app-id, socket and scheme strings." }
 "crates/zed/src/zed/windows_only_instance.rs" = { owner = "identity", max_lines = 1, reason = "Fork identity, app-id, socket and scheme strings." }
-"Cargo.lock" = { owner = "deps", max_lines = 21, reason = "Workspace wiring for fork-owned code and the lockfile, including permissions presets, VS Code extension host dependencies, the Kizra settings page, and Unix process-group cleanup." }
+"Cargo.lock" = { owner = "deps", max_lines = 23, reason = "Workspace wiring for fork-owned code and the lockfile, including permissions presets, VS Code extension host dependencies, the Kizra settings page, Unix process-group cleanup, the agent crate's kizra_fork dependency for builtin slash prompts, and the fork crate's util dependency for .copilotignore PathMatcher." }
 "Cargo.toml" = { owner = "deps", max_lines = 2, reason = "Workspace wiring for fork-owned code and the lockfile." }
 "crates/agent_ui/Cargo.toml" = { owner = "deps", max_lines = 1, reason = "Workspace wiring for the fork-owned permissions button in the composer toolbar." }
 "crates/markdown_preview/Cargo.toml" = { owner = "deps", max_lines = 1, reason = "Workspace wiring for the fork-owned VS Code-parity markdown preview style." }
@@ -32,11 +32,12 @@ upstream = "zed-industries/zed"
 "crates/github_releases/src/releases.rs" = { owner = "update", max_lines = 60, reason = "Updater repo, assets, install layout, retry handling, and newest-release selection by published_at." }
 "crates/title_bar/src/update_version.rs" = { owner = "update", max_lines = 3, reason = "Updater repo, assets, install layout and retry handling." }
 "crates/agent_ui/src/agent_configuration/configure_context_server_modal.rs" = { owner = "ui", max_lines = 1, reason = "Product-name strings renamed to Kizra." }
-"crates/agent_ui/src/agent_panel.rs" = { owner = "ui", max_lines = 31, reason = "Product-name strings renamed to Kizra; new-thread split button seam." }
-"crates/agent_ui/src/agent_ui.rs" = { owner = "ui", max_lines = 1, reason = "Product-name strings renamed to Kizra." }
+"crates/agent_ui/src/agent_panel.rs" = { owner = "ui", max_lines = 49, reason = "Product-name strings renamed to Kizra; new-thread split button seam; refuse opening imported VS Code (vscode:) session stubs." }
+"crates/sidebar/src/sidebar.rs" = { owner = "ui", max_lines = 22, reason = "Refuse opening imported VS Code (vscode:) session stubs from the archive, matching the agent panel guard." }
+"crates/agent_ui/src/agent_ui.rs" = { owner = "ui", max_lines = 13, reason = "Product-name strings renamed to Kizra; register the fork-owned VS Code session import action beside cross-channel import." }
 "crates/agent_ui/src/conversation_view.rs" = { owner = "ui", max_lines = 3, reason = "Product-facing Kizra strings." }
-"crates/agent_ui/src/conversation_view/thread_view.rs" = { owner = "ui", max_lines = 5, reason = "Product-name strings renamed to Kizra; permissions preset button in composer toolbar (button lives in kizra_fork)." }
-"crates/agent_ui/src/thread_import.rs" = { owner = "ui", max_lines = 1, reason = "Product-name strings renamed to Kizra." }
+"crates/agent_ui/src/conversation_view/thread_view.rs" = { owner = "ui", max_lines = 136, reason = "Product-name strings renamed to Kizra; permissions preset button in composer toolbar (button lives in kizra_fork); pin current chat prompt (sticky scroll) behind fork toggle; no-op link-click handling for @workspace/@terminal mentions." }
+"crates/agent_ui/src/thread_import.rs" = { owner = "ui", max_lines = 168, reason = "Product-name strings renamed to Kizra; import VS Code Copilot chat sessions as archived thread stubs behind the fork toggle (scan in background, dedupe by session id, save_all)." }
 "crates/agent_ui/src/thread_metadata_store.rs" = { owner = "ui", max_lines = 2, reason = "Product-name strings renamed to Kizra." }
 "crates/agent_ui/src/thread_worktree_archive.rs" = { owner = "ui", max_lines = 4, reason = "Product-name strings renamed to Kizra." }
 "crates/onboarding/src/basics_page.rs" = { owner = "ui", max_lines = 5, reason = "Product-name strings renamed to Kizra." }
@@ -51,8 +52,19 @@ upstream = "zed-industries/zed"
 "crates/title_bar/src/collab.rs" = { owner = "ui", max_lines = 1, reason = "Product-name strings renamed to Kizra." }
 "crates/icons/src/icons.rs" = { owner = "ui", max_lines = 1, reason = "Shield icon variant for the permissions button." }
 "crates/agent_ui/src/system_notifications.rs" = { owner = "ui", max_lines = 1, reason = "Product-facing Kizra strings." }
-"crates/agent_skills/agent_skills.rs" = { owner = "skills", max_lines = 2, reason = "Raise skill catalog budget from 50KB to 200KB so installed skills stop being dropped." }
-"crates/agent/src/agent.rs" = { owner = "skills", max_lines = 4, reason = "Catalog budget test expectations follow the 200KB constant." }
+"crates/agent_skills/agent_skills.rs" = { owner = "skills", max_lines = 217, reason = "Raise skill catalog budget from 50KB to 200KB so installed skills stop being dropped; parse VS Code .github/prompts/*.prompt.md files into slash-command skills behind the fork toggle." }
+"crates/agent/Cargo.toml" = { owner = "deps", max_lines = 1, reason = "Workspace wiring for the agent crate's kizra_fork dependency behind builtin slash prompts." }
+"crates/agent/src/agent.rs" = { owner = "skills", max_lines = 666, reason = "Catalog budget test expectations follow the 200KB constant; builtin /explain, /fix and /tests slash prompts, .github/prompts/*.prompt.md prompt files, .github/skills and .copilot/skills project skills, .copilotignore loading, and .github/agents/*.agent.md plus .github/chatmodes/*.chatmode.md custom-agent loading for trusted worktrees behind the fork toggle." }
+"crates/agent_settings/src/agent_profile.rs" = { owner = "custom-agents", max_lines = 535, reason = "File-agent profile registry, VS Code .agent.md/.chatmode.md frontmatter parsing, and settings-first profile resolution behind the fork toggle." }
+"crates/agent/src/thread.rs" = { owner = "custom-agents", max_lines = 90, reason = "Resolve file-agent profiles for tool filtering and model selection, append custom-agent instructions to the system prompt, and route @workspace/@terminal mention contents into the prompt context." }
+"crates/acp_thread/src/mention.rs" = { owner = "chat-participants", max_lines = 43, reason = "@workspace and @terminal MentionUri variants: parse, display name, icon and URI formatting for the @workspace/@terminal chat mentions." }
+"crates/agent_ui/src/completion_provider.rs" = { owner = "chat-participants", max_lines = 93, reason = "Workspace/Terminal prompt context types and gated @workspace/@terminal completions behind the fork toggle." }
+"crates/agent_ui/src/mention_set.rs" = { owner = "chat-participants", max_lines = 221, reason = "@workspace file-listing and @terminal content expansion for chat mentions, gated behind the fork toggle." }
+"crates/agent_ui/src/message_editor.rs" = { owner = "chat-participants", max_lines = 6, reason = "Advertise Workspace/Terminal context modes for @workspace/@terminal parsing; pass the workspace into paste-mention confirmation." }
+"crates/agent_ui/src/ui/mention_crease.rs" = { owner = "chat-participants", max_lines = 2, reason = "No-op click handling for @workspace/@terminal mention creases." }
+"crates/agent_ui/src/profile_selector.rs" = { owner = "custom-agents", max_lines = 10, reason = "Resolve file-agent profiles for display name and restricted-mode tool warnings in the profile selector." }
+"crates/agent/src/tools/read_file_tool.rs" = { owner = "skills", max_lines = 39, reason = ".copilotignore gate in read_file (including symlink canonical targets) behind the fork toggle." }
+"crates/agent/src/tools/grep_tool.rs" = { owner = "skills", max_lines = 27, reason = ".copilotignore filtering of grep results behind the fork toggle." }
 "docs/src/ai/skills.md" = { owner = "skills", max_lines = 2, reason = "Document the 200KB skill catalog budget." }
 "crates/agent_skills/README.md" = { owner = "skills", max_lines = 4, reason = "Document the 200KB skill catalog budget." }
 "crates/onboarding/src/onboarding.rs" = { owner = "ui", max_lines = 1, reason = "Product-facing Kizra strings." }

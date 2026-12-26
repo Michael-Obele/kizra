@@ -203,6 +203,7 @@ impl AgentTool for GrepTool {
             let mut matches_found = 0;
             let mut has_more_matches = false;
             let mut limit_reached = false;
+            let mut copilotignore_skipped = 0usize;
 
             'outer: loop {
                 let search_result = futures::select! {
@@ -257,6 +258,14 @@ impl AgentTool for GrepTool {
                     .read_with(cx, |project, cx| project.absolute_path(&project_path, cx))
                     .ok()
                     .flatten();
+
+                // Files matching `.copilotignore` are filtered out the same
+                // way the read_file tool refuses them.
+                let ignored_path = abs_path.as_deref().unwrap_or(path.as_path());
+                if cx.update(|cx| kizra_fork::copilotignore::is_ignored(cx, ignored_path)) {
+                    copilotignore_skipped += 1;
+                    continue;
+                }
 
                 while *parse_status.borrow() != ParseStatus::Idle {
                     parse_status.changed().await.map_err(|e| e.to_string())?;
@@ -395,21 +404,33 @@ impl AgentTool for GrepTool {
                 );
             }
 
-            if limit_reached {
-                Ok(format!(
+            if copilotignore_skipped > 0 {
+                log::warn!(
+                    "kizra-fork: grep skipped {copilotignore_skipped} file(s) matching `.copilotignore`"
+                );
+            }
+            let result = if limit_reached {
+                format!(
                     "Found {matches_found} matches, but the search limit was reached and later matches may be missing. Use a narrower regex or include_pattern to find them:\n{output}"
-                ))
+                )
             } else if matches_found == 0 {
-                Ok("No matches found".into())
+                "No matches found".to_string()
             } else if has_more_matches {
-                Ok(format!(
+                format!(
                     "Showing matches {}-{} (there were more matches found; use offset: {} to see next page):\n{output}",
                     input.offset + 1,
                     input.offset + matches_found,
                     input.offset + RESULTS_PER_PAGE,
+                )
+            } else {
+                format!("Found {matches_found} matches:\n{output}")
+            };
+            if copilotignore_skipped > 0 {
+                Ok(format!(
+                    "{result}\n({copilotignore_skipped} matches in `.copilotignore` files were skipped)"
                 ))
             } else {
-                Ok(format!("Found {matches_found} matches:\n{output}"))
+                Ok(result)
             }
         })
     }

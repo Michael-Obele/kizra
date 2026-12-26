@@ -2,7 +2,11 @@
 
 use gpui::App;
 
-use crate::{markdown_preview, new_thread_button, permissions, vscode};
+use crate::{
+    chat_participants, chat_sticky, copilotignore, custom_agents, markdown_preview,
+    new_thread_button, permissions, prompt_files, skills_dirs, slash_prompts, vscode,
+    vscode_import,
+};
 
 pub struct SettingsRow {
     pub id: &'static str,
@@ -25,7 +29,7 @@ struct Feature {
     set_enabled: fn(bool, &mut App) -> bool,
 }
 
-const FEATURES: [Feature; 5] = [
+const FEATURES: [Feature; 13] = [
     Feature {
         id: "permissions_presets_enabled",
         title: "Permission Presets",
@@ -60,6 +64,62 @@ const FEATURES: [Feature; 5] = [
         description: "Plus starts a new Kizra Agent thread; chevron opens the agent menu.",
         is_enabled: new_thread_button::enabled,
         set_enabled: new_thread_button::set_enabled,
+    },
+    Feature {
+        id: "chat_sticky_scroll_enabled",
+        title: "Chat Sticky Scroll",
+        description: "Pins the current prompt at the top of the chat transcript while you scroll.",
+        is_enabled: chat_sticky::enabled,
+        set_enabled: chat_sticky::set_enabled,
+    },
+    Feature {
+        id: "chat_slash_prompts_enabled",
+        title: "Builtin Slash Prompts",
+        description: "Adds /explain, /fix and /tests slash commands that expand into prompts.",
+        is_enabled: slash_prompts::enabled,
+        set_enabled: slash_prompts::set_enabled,
+    },
+    Feature {
+        id: "chat_prompt_files_enabled",
+        title: "Prompt Files",
+        description: "Loads .github/prompts/*.prompt.md files as slash commands in trusted workspaces.",
+        is_enabled: prompt_files::enabled,
+        set_enabled: prompt_files::set_enabled,
+    },
+    Feature {
+        id: "chat_copilotignore_enabled",
+        title: "Copilot Ignore",
+        description: "Respects .copilotignore in trusted workspaces: blocks agent reads of matching files (terminal access is not blocked).",
+        is_enabled: copilotignore::enabled,
+        set_enabled: copilotignore::set_enabled,
+    },
+    Feature {
+        id: "chat_skills_dirs_enabled",
+        title: "Skills Directory Parity",
+        description: "Also loads skills from .github/skills and .copilot/skills in trusted workspaces.",
+        is_enabled: skills_dirs::enabled,
+        set_enabled: skills_dirs::set_enabled,
+    },
+    Feature {
+        id: "chat_vscode_import_enabled",
+        title: "VS Code Session Import",
+        description: "Imports VS Code Copilot chat sessions as archived threads.",
+        is_enabled: vscode_import::enabled,
+        set_enabled: vscode_import::set_enabled,
+    },
+    Feature {
+        id: "chat_custom_agents_enabled",
+        title: "Custom Agents",
+        description: "Loads .github/agents and .github/chatmodes files as chat profiles in trusted workspaces.",
+        is_enabled: custom_agents::enabled,
+        set_enabled: custom_agents::set_enabled,
+    },
+    Feature {
+        id: "chat_participants_enabled",
+        title: "Chat Participants",
+        description: "Adds @workspace and @terminal mentions to chat.",
+        is_enabled: chat_participants::enabled,
+        set_enabled: chat_participants::set_enabled,
     },
 ];
 
@@ -98,6 +158,14 @@ mod tests {
         assert_eq!(
             ids,
             [
+                "chat_copilotignore_enabled",
+                "chat_custom_agents_enabled",
+                "chat_participants_enabled",
+                "chat_prompt_files_enabled",
+                "chat_skills_dirs_enabled",
+                "chat_slash_prompts_enabled",
+                "chat_sticky_scroll_enabled",
+                "chat_vscode_import_enabled",
                 "markdown_in_tab_preview_enabled",
                 "markdown_preview_parity_enabled",
                 "new_thread_split_button_enabled",
@@ -150,6 +218,15 @@ mod tests {
         assert!(feature("markdown_in_tab_preview_enabled").is_some());
         assert!(feature("vscode_extensions_enabled").is_some());
         assert!(feature("new_thread_split_button_enabled").is_some());
+        assert!(feature("chat_sticky_scroll_enabled").is_some());
+        assert!(feature("chat_slash_prompts_enabled").is_some());
+        assert!(feature("chat_prompt_files_enabled").is_some());
+        assert!(feature("chat_copilotignore_enabled").is_some());
+        assert!(feature("chat_skills_dirs_enabled").is_some());
+        assert!(feature("chat_vscode_import_enabled").is_some());
+        assert!(feature("chat_custom_agents_enabled").is_some());
+        assert!(feature("chat_participants_enabled").is_some());
+        assert_eq!(FEATURES.len(), 13);
         assert!(feature("Permission Presets").is_none());
         assert!(feature("").is_none());
     }

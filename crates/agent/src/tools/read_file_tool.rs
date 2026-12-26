@@ -353,7 +353,7 @@ impl AgentTool for ReadFileTool {
                 }).map_err(tool_content_err)?;
 
             // Check settings exclusions synchronously
-            project.read_with(cx, |_project, cx| {
+            project.read_with(cx, |project, cx| {
                 let global_settings = WorktreeSettings::get_global(cx);
                 if global_settings.is_path_excluded(&project_path.path) {
                     anyhow::bail!(
@@ -380,6 +380,44 @@ impl AgentTool for ReadFileTool {
                 if worktree_settings.is_path_private(&project_path.path) {
                     anyhow::bail!(
                         "Cannot read file because its path matches the worktree `private_files` setting: {}",
+                        input.path
+                    );
+                }
+
+                if kizra_fork::copilotignore::is_ignored(cx, &abs_path) {
+                    anyhow::bail!(
+                        "Cannot read file because its path matches `.copilotignore`: {}",
+                        input.path
+                    );
+                }
+
+                // Safe (in-worktree) paths have no canonical target from the
+                // resolver, but the worktree entry's canonical_path resolves
+                // symlinks inside the worktree; gate that too so an
+                // in-worktree symlink cannot smuggle an ignored file past
+                // the lexical check.
+                let entry_canonical_path = project
+                    .worktree_for_id(project_path.worktree_id, cx)
+                    .and_then(|worktree| {
+                        worktree
+                            .read(cx)
+                            .entry_for_path(&project_path.path)
+                            .and_then(|entry| entry.canonical_path.clone())
+                    });
+                if let Some(canonical_path) = &entry_canonical_path
+                    && kizra_fork::copilotignore::is_ignored(cx, canonical_path)
+                {
+                    anyhow::bail!(
+                        "Cannot read file because its path matches `.copilotignore`: {}",
+                        input.path
+                    );
+                }
+
+                if let Some(canonical_target) = &symlink_canonical_target
+                    && kizra_fork::copilotignore::is_ignored(cx, canonical_target)
+                {
+                    anyhow::bail!(
+                        "Cannot read file because its path matches `.copilotignore`: {}",
                         input.path
                     );
                 }

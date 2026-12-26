@@ -88,7 +88,7 @@ pub(crate) use model_selector::ModelSelector;
 pub(crate) use model_selector_popover::ModelSelectorPopover;
 pub use thread_import::{
     AcpThreadImportOnboarding, CrossChannelImportOnboarding, ThreadImportModal,
-    channels_with_threads, import_threads_from_other_channels,
+    channels_with_threads, import_threads_from_other_channels, import_vscode_chat_sessions,
 };
 pub use zed_actions::agent::CycleFavoriteModels;
 pub use zed_actions::{CreateWorktree, NewWorktreeBranchTarget, SwitchWorktree};
@@ -732,6 +732,17 @@ pub fn init(
              _window: &mut Window,
              cx: &mut Context<Workspace>| {
                 import_threads_from_other_channels(workspace, cx);
+            },
+        );
+    })
+    .detach();
+    cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
+        workspace.register_action(
+            |workspace: &mut Workspace,
+             _: &kizra_fork::vscode_import::ImportVsCodeChatSessions,
+             _window: &mut Window,
+             cx: &mut Context<Workspace>| {
+                import_vscode_chat_sessions(workspace, cx);
             },
         );
     })

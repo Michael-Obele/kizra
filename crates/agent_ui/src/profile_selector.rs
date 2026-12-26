@@ -1,9 +1,7 @@
 use crate::{
     CycleModeSelector, ManageProfiles, ToggleProfileSelector, ui::documentation_aside_side,
 };
-use agent_settings::{
-    AgentProfile, AgentProfileId, AgentSettings, AvailableProfiles, builtin_profiles,
-};
+use agent_settings::{AgentProfile, AgentProfileId, AvailableProfiles, builtin_profiles};
 use fuzzy::{StringMatch, StringMatchCandidate, match_strings};
 use gpui::{
     Action, AnyElement, AnyView, App, BackgroundExecutor, Context, DismissEvent, Empty, Entity,
@@ -205,9 +203,12 @@ impl Render for ProfileSelector {
 
         let picker = self.ensure_picker(window, cx);
 
-        let settings = AgentSettings::get_global(cx);
         let profile_id = self.provider.profile_id(cx);
-        let profile = settings.profiles.get(&profile_id);
+        // File profiles (VS Code custom agents) resolve here for display;
+        // settings write paths elsewhere stay settings-only. Display uses
+        // the merged registry because the provider exposes no project
+        // roots; thread-side resolution is roots-scoped.
+        let profile = AgentProfile::resolve_profile(&profile_id, cx);
 
         let selected_profile = profile
             .map(|profile| profile.name.clone())
@@ -383,8 +384,10 @@ impl ProfilePickerDelegate {
 
     /// Tools enabled by a profile that are forbidden while the workspace is
     /// restricted. Returns an empty list for profiles that are safe to use.
+    /// Uses the merged registry because no project roots are available here
+    /// (warning display only); thread-side tool gating is roots-scoped.
     fn restricted_forbidden_tools(profile_id: &AgentProfileId, cx: &App) -> Vec<SharedString> {
-        let Some(profile) = AgentSettings::get_global(cx).profiles.get(profile_id) else {
+        let Some(profile) = AgentProfile::resolve_profile(profile_id, cx) else {
             return Vec::new();
         };
         profile

@@ -770,6 +770,127 @@ pub fn read_skill_body_from_content(
     Ok(body.trim().to_string())
 }
 
+/// Parse a VS Code prompt file (`.github/prompts/<name>.prompt.md`) into a
+/// `Skill` so it can be invoked as a `/<name>` slash command. Frontmatter is
+/// optional: when present its `name`/`description` win, otherwise the name
+/// comes from the file stem and the description from the first non-empty
+/// line. The body is intentionally NOT returned — it is re-read at
+/// execution time via [`read_prompt_body_from_content`].
+pub fn parse_prompt_file(
+    skill_file_path: &Path,
+    content: &str,
+    source: SkillSource,
+) -> Result<Skill, SkillLoadError> {
+    let file_name = skill_file_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stem = file_name.strip_suffix(".prompt.md").unwrap_or(&file_name);
+    if stem.trim().is_empty() {
+        return Err(SkillLoadError {
+            path: skill_file_path.to_path_buf(),
+            message: "Prompt file has an empty name".to_string(),
+        });
+    }
+    let Some(stem_name) = slugify_skill_name(stem) else {
+        return Err(SkillLoadError {
+            path: skill_file_path.to_path_buf(),
+            message: format!("Prompt file name `{stem}` does not produce a valid skill name"),
+        });
+    };
+
+    // The extractor trims leading whitespace before looking for `---`, so
+    // detection must do the same: content whose trimmed form starts with
+    // `---` is treated as frontmatter-present (and errors when malformed).
+    let (name, description) = if content.trim_start().starts_with("---") {
+        let (metadata, _body) = extract_skill_frontmatter(content).map_err(|error| {
+            SkillLoadError {
+                path: skill_file_path.to_path_buf(),
+                message: error.to_string(),
+            }
+        })?;
+        let name = if metadata.name.trim().is_empty() {
+            stem_name.clone()
+        } else {
+            match slugify_skill_name(&metadata.name) {
+                Some(slug) => slug,
+                None => {
+                    return Err(SkillLoadError {
+                        path: skill_file_path.to_path_buf(),
+                        message: format!(
+                            "Prompt name `{}` does not produce a valid skill name",
+                            metadata.name
+                        ),
+                    });
+                }
+            }
+        };
+        let description = if metadata.description.trim().is_empty() {
+            format!("Prompt: {name}")
+        } else {
+            metadata.description
+        };
+        (name, description)
+    } else {
+        let description = content
+            .lines()
+            .map(|line| line.trim())
+            .find(|line| !line.is_empty())
+            .map(|line| line.chars().take(200).collect::<String>())
+            .filter(|line| !line.is_empty())
+            .unwrap_or_else(|| format!("Prompt: {stem_name}"));
+        (stem_name, description)
+    };
+
+    if let Err(error) = validate_name(&name) {
+        return Err(SkillLoadError {
+            path: skill_file_path.to_path_buf(),
+            message: error.to_string(),
+        });
+    }
+
+    let directory_path = skill_file_path
+        .parent()
+        .map(|parent| parent.to_path_buf())
+        .unwrap_or_default();
+
+    Ok(Skill {
+        name,
+        description,
+        source,
+        directory_path,
+        skill_file_path: skill_file_path.to_path_buf(),
+        load_warnings: Vec::new(),
+        disable_model_invocation: true,
+        embedded_body: None,
+    })
+}
+
+/// Read the body of a prompt file: everything after the frontmatter when
+/// present, otherwise the whole content. Content whose trimmed form starts
+/// with `---` but whose frontmatter fails to parse is an error rather
+/// than a silent fallback to the raw content, as is content over
+/// [`MAX_SKILL_FILE_SIZE`].
+pub fn read_prompt_body_from_content(content: &str) -> Result<String, SkillLoadError> {
+    let load_error = |message: String| SkillLoadError {
+        path: PathBuf::new(),
+        message,
+    };
+    if content.len() > MAX_SKILL_FILE_SIZE {
+        return Err(load_error(format!(
+            "Prompt file exceeds maximum size of {}KB",
+            MAX_SKILL_FILE_SIZE / 1024
+        )));
+    }
+    if content.trim_start().starts_with("---") {
+        let (_metadata, body) =
+            extract_skill_frontmatter(content).map_err(|error| load_error(error.to_string()))?;
+        Ok(body.trim().to_string())
+    } else {
+        Ok(content.trim().to_string())
+    }
+}
+
 /// Content of the built-in `create-skill` SKILL.md, embedded at compile time.
 const CREATE_SKILL_CONTENT: &str = include_str!("builtin/create-skill/SKILL.md");
 
@@ -1130,6 +1251,100 @@ Do the thing.
         assert_eq!(skill.directory_path, Path::new("/skills/my-skill"));
         // Default: skill is invocable by both model and user.
         assert!(!skill.disable_model_invocation);
+    }
+
+    #[test]
+    fn test_parse_prompt_file_with_frontmatter() {
+        let content =
+            "---\nname: my-prompt\ndescription: A prompt description\n---\n\nPrompt body.\n";
+        let skill = parse_prompt_file(
+            Path::new("/project/.github/prompts/other-name.prompt.md"),
+            content,
+            SkillSource::Global,
+        )
+        .expect("prompt file with frontmatter should parse");
+        assert_eq!(skill.name, "my-prompt");
+        assert_eq!(skill.description, "A prompt description");
+        assert_eq!(skill.directory_path, Path::new("/project/.github/prompts"));
+        assert!(skill.disable_model_invocation);
+        assert!(skill.load_warnings.is_empty());
+        assert!(skill.embedded_body.is_none());
+    }
+
+    #[test]
+    fn test_parse_prompt_file_leading_blank_lines_before_frontmatter() {
+        // The extractor trims leading whitespace, so blank lines before
+        // `---` still count as frontmatter-present.
+        let content =
+            "\n\n---\nname: Trimmed Prompt\ndescription: After blanks\n---\n\nBody.\n";
+        let skill = parse_prompt_file(
+            Path::new("/project/.github/prompts/stem-name.prompt.md"),
+            content,
+            SkillSource::Global,
+        )
+        .expect("prompt file with blank lines before frontmatter should parse");
+        assert_eq!(skill.name, "trimmed-prompt");
+        assert_eq!(skill.description, "After blanks");
+
+        // Broken frontmatter after blank lines is an error, not a fallback.
+        let broken = "\n\n---\nname: [broken\n";
+        assert!(
+            parse_prompt_file(
+                Path::new("/project/.github/prompts/stem-name.prompt.md"),
+                broken,
+                SkillSource::Global,
+            )
+            .is_err()
+        );
+        assert!(read_prompt_body_from_content(broken).is_err());
+        assert_eq!(
+            read_prompt_body_from_content(content).expect("body after trimmed frontmatter"),
+            "Body."
+        );
+    }
+
+    #[test]
+    fn test_parse_prompt_file_without_frontmatter() {
+        let content = "\n\n# Explain this\n\nBody text.\n";
+        let skill = parse_prompt_file(
+            Path::new("/project/.github/prompts/Explain This.prompt.md"),
+            content,
+            SkillSource::Global,
+        )
+        .expect("prompt file without frontmatter should parse");
+        assert_eq!(skill.name, "explain-this");
+        assert_eq!(skill.description, "# Explain this");
+        assert!(skill.disable_model_invocation);
+    }
+
+    #[test]
+    fn test_parse_prompt_file_truncates_long_first_line() {
+        let content = format!("{}\n\nBody.", "a".repeat(300));
+        let skill = parse_prompt_file(
+            Path::new("/project/.github/prompts/long.prompt.md"),
+            &content,
+            SkillSource::Global,
+        )
+        .expect("prompt file with long first line should parse");
+        assert_eq!(skill.description.chars().count(), 200);
+        assert_eq!(skill.description, "a".repeat(200));
+    }
+
+    #[test]
+    fn test_read_prompt_body_from_content() {
+        let with_frontmatter = "---\nname: my-prompt\ndescription: Desc\n---\n\n  Body here.  \n";
+        assert_eq!(
+            read_prompt_body_from_content(with_frontmatter).expect("frontmatter body"),
+            "Body here."
+        );
+        let without_frontmatter = "\n  Just a prompt.  \n";
+        assert_eq!(
+            read_prompt_body_from_content(without_frontmatter).expect("plain body"),
+            "Just a prompt."
+        );
+        assert!(read_prompt_body_from_content("---\nname: [broken\n").is_err());
+        let oversized = "x".repeat(MAX_SKILL_FILE_SIZE + 1);
+        assert!(read_prompt_body_from_content(&oversized).is_err());
     }
 
     #[test]

@@ -5,12 +5,20 @@
 //! in CI, so an upstream sync cannot quietly grow the fork's patch surface.
 
 pub mod about;
+pub mod chat_participants;
+pub mod chat_sticky;
 pub mod config;
+pub mod copilotignore;
+pub mod custom_agents;
 pub mod markdown_preview;
 pub mod new_thread_button;
 pub mod permissions;
+pub mod prompt_files;
 pub mod settings_page;
+pub mod skills_dirs;
+pub mod slash_prompts;
 pub mod vscode;
+pub mod vscode_import;
 
 pub use about::about_close_button;
 pub use permissions::permissions_button;
@@ -30,4 +38,12 @@ pub fn init(cx: &mut App) {
     permissions::init(cx);
     vscode::init(cx);
     new_thread_button::init(cx);
+    chat_sticky::init(cx);
+    chat_participants::init(cx);
+    slash_prompts::init(cx);
+    prompt_files::init(cx);
+    copilotignore::init(cx);
+    skills_dirs::init(cx);
+    vscode_import::init(cx);
+    custom_agents::init(cx);
 }

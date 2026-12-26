@@ -4418,6 +4418,28 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // VS Code sessions import as archived references only; refuse
+        // before any unarchive/activate path below (both the empty-folder
+        // shortcut and the async restore path).
+        if metadata
+            .session_id
+            .as_ref()
+            .is_some_and(|session_id| session_id.0.starts_with("vscode:"))
+        {
+            if let Some(workspace) = self
+                .multi_workspace
+                .upgrade()
+                .map(|w| w.read(cx).workspace().clone())
+            {
+                Self::show_thread_title_toast(
+                    workspace,
+                    "VS Code sessions are imported as archived references and cannot be resumed in Kizra.",
+                    cx,
+                );
+            }
+            return;
+        }
+
         let thread_id = metadata.thread_id;
         let weak_archive_view = match &self.view {
             SidebarView::Archive(view) => Some(view.downgrade()),

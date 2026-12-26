@@ -18,8 +18,8 @@ use crate::sandboxing::{
 };
 use agent_client_protocol::v2::schema as acp_v2;
 use agent_settings::{
-    AgentProfileId, AgentProfileSettings, AgentSettings, AutoCompactThreshold, COMPACTION_PROMPT,
-    SUMMARIZE_THREAD_DETAILED_PROMPT, SUMMARIZE_THREAD_PROMPT, builtin_profiles,
+    AgentProfile, AgentProfileId, AgentProfileSettings, AgentSettings, AutoCompactThreshold,
+    COMPACTION_PROMPT, SUMMARIZE_THREAD_DETAILED_PROMPT, SUMMARIZE_THREAD_PROMPT, builtin_profiles,
 };
 use anyhow::{Context as _, Result, anyhow};
 use chrono::{DateTime, Local, Utc};
@@ -501,6 +501,20 @@ impl UserMessage {
                         MentionUri::Skill { name, source, .. } => {
                             let label = format!("{} ({})", name, source);
                             write!(&mut skills_context, "\nSkill: {}\n{}\n", label, content).ok();
+                        }
+                        MentionUri::Workspace => {
+                            write!(&mut file_context, "\n{content}\n").ok();
+                        }
+                        MentionUri::Terminal => {
+                            write!(
+                                &mut selection_context,
+                                "\n{}",
+                                MarkdownCodeBlock {
+                                    tag: "console",
+                                    text: content
+                                }
+                            )
+                            .ok();
                         }
                         MentionUri::ContextServer { server_id } => {
                             // The id is written verbatim. `mcp:<server>:<tool>` is
@@ -1877,11 +1891,15 @@ impl Thread {
         let model = match (resolved_saved_model, saved_selection) {
             (Some(model), _) => ThreadModel::Ready(model),
             (None, Some(selection)) => ThreadModel::Unresolved(selection),
-            (None, None) => Self::resolve_profile_model(&profile_id, cx)
-                .or_else(|| {
-                    LanguageModelRegistry::global(cx)
-                        .update(cx, |registry, _cx| registry.default_model())
-                })
+            (None, None) => Self::resolve_profile_model(
+                &profile_id,
+                &Self::project_root_paths(&project, cx),
+                cx,
+            )
+            .or_else(|| {
+                LanguageModelRegistry::global(cx)
+                    .update(cx, |registry, _cx| registry.default_model())
+            })
                 .map_or(ThreadModel::Unset, ThreadModel::Ready),
         };
 
@@ -2496,7 +2514,8 @@ impl Thread {
         self.profile_id = profile_id.clone();
 
         // Swap to the profile's preferred model when available.
-        if let Some(model) = Self::resolve_profile_model(&self.profile_id, cx) {
+        let roots = Self::project_root_paths(&self.project, cx);
+        if let Some(model) = Self::resolve_profile_model(&self.profile_id, &roots, cx) {
             self.set_model(model, cx);
         }
 
@@ -2767,16 +2786,48 @@ impl Thread {
         None
     }
 
+    /// Absolute roots of the visible worktrees of `project`, used to scope
+    /// file-agent (VS Code custom agent) profile resolution to this project.
+    fn project_root_paths(project: &Entity<Project>, cx: &App) -> Vec<PathBuf> {
+        project
+            .read(cx)
+            .visible_worktrees(cx)
+            .map(|worktree| {
+                let worktree = worktree.read(cx);
+                (*worktree.abs_path()).to_path_buf()
+            })
+            .collect()
+    }
+
+    /// Fail-closed fallback used when a profile id resolves to nothing:
+    /// the built-in `minimal` settings profile when present, otherwise a
+    /// constructed profile with no tools enabled. Never fall back to a
+    /// permissive profile like `write`.
+    fn minimal_fallback_profile(cx: &App) -> AgentProfileSettings {
+        AgentSettings::get_global(cx)
+            .profiles
+            .get(&AgentProfileId(builtin_profiles::MINIMAL.into()))
+            .cloned()
+            .unwrap_or_else(|| AgentProfileSettings {
+                name: builtin_profiles::MINIMAL.into(),
+                tools: IndexMap::default(),
+                enable_all_context_servers: false,
+                context_servers: IndexMap::default(),
+                default_model: None,
+            })
+    }
+
     /// Look up the active profile and resolve its preferred model if one is configured.
+    /// File profiles only resolve for the project roots they were loaded from;
+    /// an unresolved id uses the `minimal` fallback's model preference.
     fn resolve_profile_model(
         profile_id: &AgentProfileId,
+        roots: &[PathBuf],
         cx: &mut Context<Self>,
     ) -> Option<LanguageModel> {
-        let selection = AgentSettings::get_global(cx)
-            .profiles
-            .get(profile_id)?
-            .default_model
-            .clone()?;
+        let profile = AgentProfile::resolve_profile_for_roots(profile_id, roots, cx)
+            .unwrap_or_else(|| Self::minimal_fallback_profile(cx));
+        let selection = profile.default_model.clone()?;
         Self::resolve_model_from_selection(&selection, cx)
     }
 
@@ -4630,9 +4681,13 @@ impl Thread {
         let Some(model) = self.model() else {
             return BTreeMap::new();
         };
-        let Some(profile) = AgentSettings::get_global(cx).profiles.get(&self.profile_id) else {
-            return BTreeMap::new();
-        };
+        let roots = Self::project_root_paths(&self.project, cx);
+        // File profiles only resolve for this project's roots. When the id
+        // resolves to nothing (settings and file registry both miss), fall
+        // back to the fail-closed `minimal` profile — never to `write`;
+        // restricted-workspace stripping below still applies on top.
+        let profile = AgentProfile::resolve_profile_for_roots(&self.profile_id, &roots, cx)
+            .unwrap_or_else(|| Self::minimal_fallback_profile(cx));
         // Terminal variants are configured by users under the canonical
         // `terminal` name. Expose the one matching the current sandbox state
         // to the model under that name.
@@ -4858,7 +4913,7 @@ impl Thread {
         log::trace!("Building request messages from {} thread messages", end_ix);
 
         let user_agents_md = UserAgentsMd::global(cx).and_then(|s| s.content().cloned());
-        let system_prompt = SystemPromptTemplate {
+        let mut system_prompt = SystemPromptTemplate {
             project: self.project_context.read(cx),
             available_tools,
             model_name: self.model().map(|m| m.name().0.to_string()),
@@ -4875,6 +4930,24 @@ impl Thread {
         .render(&self.templates)
         .context("failed to build system prompt")
         .expect("Invalid template");
+        // File profiles (VS Code custom agents) contribute their body as
+        // instructions, unless a settings profile shadows the same id.
+        // Only the entry registered for this project's roots contributes.
+        let roots = Self::project_root_paths(&self.project, cx);
+        if AgentSettings::get_global(cx)
+            .profiles
+            .get(&self.profile_id)
+            .is_none()
+            && let Some(file_agent) =
+                AgentProfile::file_agent_for_roots(&self.profile_id, &roots, cx)
+            && !file_agent.instructions.is_empty()
+        {
+            let instructions: String = file_agent.instructions.chars().take(32 * 1024).collect();
+            system_prompt.push_str(&format!(
+                "\n\n# Custom agent instructions ({})\n{instructions}",
+                file_agent.settings.name
+            ));
+        }
         let mut messages = vec![LanguageModelRequestMessage {
             role: Role::System,
             content: vec![system_prompt.into()],

@@ -78,6 +78,12 @@ pub enum MentionUri {
     ContextServer {
         server_id: String,
     },
+    // Kizra fork: `@workspace` / `@terminal` chat participants. These are
+    // externally-tagged variants, so threads saved by this build will not
+    // deserialize in older builds that lack them; accepted for a fork-only
+    // mention kind.
+    Workspace,
+    Terminal,
 }
 
 impl MentionUri {
@@ -180,6 +186,12 @@ impl MentionUri {
                         include_errors,
                         include_warnings,
                     })
+                } else if path == "/agent/workspace" {
+                    validate_query_params(&url, &[])?;
+                    Ok(Self::Workspace)
+                } else if path == "/agent/terminal" {
+                    validate_query_params(&url, &[])?;
+                    Ok(Self::Terminal)
                 } else if path.starts_with("/agent/pasted-image") {
                     let name =
                         single_query_param(&url, "name")?.unwrap_or_else(|| "Image".to_string());
@@ -343,6 +355,8 @@ impl MentionUri {
             | MentionUri::TerminalSelection { .. }
             | MentionUri::GitDiff { .. }
             | MentionUri::MergeConflict { .. }
+            | MentionUri::Workspace
+            | MentionUri::Terminal
             | MentionUri::ContextServer { .. } => None,
         }
     }
@@ -359,6 +373,8 @@ impl MentionUri {
             MentionUri::Thread { name, .. } => name.clone(),
             MentionUri::Rule { name, .. } => name.clone(),
             MentionUri::Diagnostics { .. } => "Diagnostics".to_string(),
+            MentionUri::Workspace => "Workspace".to_string(),
+            MentionUri::Terminal => "Terminal".to_string(),
             MentionUri::TerminalSelection { line_count } => {
                 if *line_count == 1 {
                     "Terminal (1 line)".to_string()
@@ -461,6 +477,8 @@ impl MentionUri {
             MentionUri::Thread { .. } => IconName::Thread.path().into(),
             MentionUri::Rule { .. } => IconName::Reader.path().into(),
             MentionUri::Diagnostics { .. } => IconName::Warning.path().into(),
+            MentionUri::Workspace => IconName::Folder.path().into(),
+            MentionUri::Terminal => IconName::Terminal.path().into(),
             MentionUri::TerminalSelection { .. } => IconName::Terminal.path().into(),
             MentionUri::Selection { .. } => IconName::Reader.path().into(),
             MentionUri::Fetch { .. } => IconName::ToolWeb.path().into(),
@@ -569,6 +587,8 @@ impl MentionUri {
                 }
                 url
             }
+            MentionUri::Workspace => Url::parse("zed:///agent/workspace").unwrap(),
+            MentionUri::Terminal => Url::parse("zed:///agent/terminal").unwrap(),
             MentionUri::Fetch { url } => url.clone(),
             MentionUri::TerminalSelection { line_count } => {
                 let mut url = Url::parse("zed:///agent/terminal-selection").unwrap();
@@ -1439,6 +1459,29 @@ mod tests {
         assert_eq!(link, "[@github](zed:///agent/context-server/github)");
         let parsed = MentionUri::parse("zed:///agent/context-server/github", PathStyle::local()).unwrap();
         assert_eq!(parsed, uri);
+    }
+
+    #[test]
+    fn test_parse_workspace_and_terminal_uri_round_trip() {
+        for (uri, expected_uri, name) in [
+            (MentionUri::Workspace, "zed:///agent/workspace", "Workspace"),
+            (MentionUri::Terminal, "zed:///agent/terminal", "Terminal"),
+        ] {
+            assert_eq!(uri.name(), name);
+            assert_eq!(uri.to_uri().to_string(), expected_uri);
+            assert_eq!(
+                MentionUri::parse(expected_uri, PathStyle::local()).unwrap(),
+                uri
+            );
+            assert_eq!(
+                uri.as_link().to_string(),
+                format!("[@{name}]({expected_uri})")
+            );
+            assert!(
+                MentionUri::parse(&format!("{expected_uri}?unexpected=1"), PathStyle::local())
+                    .is_err()
+            );
+        }
     }
 
     #[test]

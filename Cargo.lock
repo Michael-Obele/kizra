@@ -283,6 +283,7 @@ dependencies = [
  "http_proxy",
  "indoc",
  "itertools 0.14.0",
+ "kizra_fork",
  "language",
  "language_model",
  "language_models",
@@ -9542,6 +9543,7 @@ dependencies = [
  "settings",
  "smol",
  "ui",
+ "util",
  "workspace",
  "zed_actions",
 ]

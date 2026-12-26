@@ -212,6 +212,8 @@ fn open_mention_uri(
         MentionUri::PastedImage { .. }
         | MentionUri::Selection { abs_path: None, .. }
         | MentionUri::Diagnostics { .. }
+        | MentionUri::Workspace
+        | MentionUri::Terminal
         | MentionUri::TerminalSelection { .. }
         | MentionUri::GitDiff { .. }
         | MentionUri::MergeConflict { .. }

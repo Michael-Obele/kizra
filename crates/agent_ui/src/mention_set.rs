@@ -34,12 +34,13 @@ use std::{
     rc::Rc,
     sync::Arc,
 };
+use terminal_view::{TerminalView, terminal_panel::TerminalPanel};
 use text::OffsetRangeExt;
 use ui::{Disclosure, Toggleable, prelude::*};
 use util::{ResultExt, debug_panic, rel_path::RelPath};
 use workspace::{Workspace, notifications::NotifyResultExt as _};
 
-use crate::ui::MentionCrease;
+use crate::{AgentPanel, ui::MentionCrease};
 
 pub type MentionTask = Shared<Task<Result<Mention, String>>>;
 
@@ -85,9 +86,15 @@ impl MentionSet {
             return Task::ready(Err(anyhow!("Project not found")));
         };
         let mentions = self.mentions.clone();
+        let participants_enabled = kizra_fork::chat_participants::enabled(cx);
         cx.spawn(async move |cx| {
             let mut contents = HashMap::default();
             for (crease_id, (mention_uri, task)) in mentions {
+                if !participants_enabled
+                    && matches!(mention_uri, MentionUri::Workspace | MentionUri::Terminal)
+                {
+                    continue;
+                }
                 let content = if full_mention_content
                     && let MentionUri::Directory { abs_path } = &mention_uri
                 {
@@ -134,6 +141,7 @@ impl MentionSet {
         mention_uri: MentionUri,
         supports_images: bool,
         http_client: Arc<HttpClientWithUrl>,
+        workspace: Option<WeakEntity<Workspace>>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Mention>> {
         match mention_uri {
@@ -171,6 +179,8 @@ impl MentionSet {
             MentionUri::ContextServer { server_id } => {
                 self.confirm_mention_for_context_server(server_id, cx)
             }
+            MentionUri::Workspace => self.confirm_mention_for_workspace(cx),
+            MentionUri::Terminal => self.confirm_mention_for_terminal(workspace, None, cx),
             MentionUri::PastedImage { .. }
             | MentionUri::TerminalSelection { .. }
             | MentionUri::MergeConflict { .. }
@@ -363,6 +373,10 @@ impl MentionSet {
             }
             MentionUri::ContextServer { server_id } => {
                 self.confirm_mention_for_context_server(server_id, cx)
+            }
+            MentionUri::Workspace => self.confirm_mention_for_workspace(cx),
+            MentionUri::Terminal => {
+                self.confirm_mention_for_terminal(Some(workspace.downgrade()), Some(window), cx)
             }
         };
         let task = cx
@@ -801,6 +815,178 @@ impl MentionSet {
             }
         })
     }
+
+    fn confirm_mention_for_workspace(&self, cx: &mut Context<Self>) -> Task<Result<Mention>> {
+        if !kizra_fork::chat_participants::enabled(cx) {
+            return Task::ready(Err(anyhow!(
+                "Chat participants are turned off in Kizra settings"
+            )));
+        }
+        let Some(project) = self.project.upgrade() else {
+            return Task::ready(Err(anyhow!("project not found")));
+        };
+
+        let worktrees: Vec<_> = project.read(cx).visible_worktrees(cx).collect();
+        let multiple_worktrees = worktrees.len() > 1;
+        let mut paths: Vec<String> = Vec::new();
+        'collect_paths: for worktree in &worktrees {
+            let worktree = worktree.read(cx);
+            let root_name = worktree.root_name_str().to_string();
+            for entry in worktree.files(false, 0) {
+                if paths.len() >= WORKSPACE_LISTING_MAX_PATHS {
+                    break 'collect_paths;
+                }
+                if !entry.is_file() || entry.is_private {
+                    continue;
+                }
+                let abs_path = worktree.absolutize(&entry.path);
+                if kizra_fork::copilotignore::is_ignored(cx, &abs_path) {
+                    continue;
+                }
+                if multiple_worktrees {
+                    paths.push(format!("{root_name}/{}", entry.path.as_unix_str()));
+                } else {
+                    paths.push(entry.path.as_unix_str().to_string());
+                }
+            }
+        }
+        if paths.is_empty() {
+            return Task::ready(Err(anyhow!("No files found in workspace")));
+        }
+
+        Task::ready(Ok(Mention::Text {
+            content: format_workspace_listing(&paths),
+            tracked_buffers: Vec::new(),
+        }))
+    }
+
+    fn confirm_mention_for_terminal(
+        &self,
+        workspace: Option<WeakEntity<Workspace>>,
+        window: Option<&Window>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Mention>> {
+        if !kizra_fork::chat_participants::enabled(cx) {
+            return Task::ready(Err(anyhow!(
+                "Chat participants are turned off in Kizra settings"
+            )));
+        }
+        let Some(workspace) = workspace.and_then(|workspace| workspace.upgrade()) else {
+            return Task::ready(Err(anyhow!("No active terminal")));
+        };
+        let Some(content) =
+            active_terminal_text(&workspace, window, cx).filter(|text| !text.is_empty())
+        else {
+            return Task::ready(Err(anyhow!("No active terminal")));
+        };
+
+        Task::ready(Ok(Mention::Text {
+            content: truncate_terminal_text(&content, TERMINAL_TEXT_CAP_BYTES),
+            tracked_buffers: Vec::new(),
+        }))
+    }
+}
+
+const WORKSPACE_LISTING_MAX_PATHS: usize = 1000;
+const WORKSPACE_LISTING_CAP_BYTES: usize = 50 * 1024;
+const TERMINAL_TEXT_CAP_BYTES: usize = 50 * 1024;
+const TERMINAL_TRUNCATED_MARKER: &str = "[earlier terminal output truncated]\n";
+
+/// Formats the `@workspace` file listing: paths sorted, capped at
+/// [`WORKSPACE_LISTING_MAX_PATHS`] entries and [`WORKSPACE_LISTING_CAP_BYTES`]
+/// bytes, under a `Workspace files (N shown):` header following the spec's
+/// `Workspace files (N shown):\n` format.
+fn format_workspace_listing(paths: &[String]) -> String {
+    let mut sorted: Vec<&String> = paths.iter().collect();
+    sorted.sort();
+    sorted.dedup();
+    // Reserve room for the header ("Workspace files (1000 shown):\n") so
+    // the header count can report the lines actually displayed.
+    const HEADER_RESERVE_BYTES: usize = 32;
+    let mut shown: Vec<&String> = Vec::new();
+    let mut bytes = HEADER_RESERVE_BYTES;
+    for path in sorted.iter().take(WORKSPACE_LISTING_MAX_PATHS) {
+        if bytes + path.len() + 1 > WORKSPACE_LISTING_CAP_BYTES {
+            break;
+        }
+        bytes += path.len() + 1;
+        shown.push(path);
+    }
+    let mut output = format!("Workspace files ({} shown):\n", shown.len());
+    for path in shown {
+        output.push_str(path);
+        output.push('\n');
+    }
+    output
+}
+
+/// Keeps the last `cap` bytes of terminal text (on a char boundary),
+/// prefixing [`TERMINAL_TRUNCATED_MARKER`] when anything was dropped.
+fn truncate_terminal_text(text: &str, cap: usize) -> String {
+    if text.len() <= cap {
+        return text.to_string();
+    }
+    let tail_budget = cap.saturating_sub(TERMINAL_TRUNCATED_MARKER.len());
+    let mut start = text.len() - tail_budget;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("{TERMINAL_TRUNCATED_MARKER}{}", &text[start..])
+}
+
+/// Full contents of the active terminal. A focused terminal wins first
+/// (mirroring `resolve_inline_assist_target` in inline_assistant.rs: the
+/// terminal panel when it contains focus, then the agent panel's visible
+/// terminal when it is focused); otherwise fall back to the visible
+/// surfaces in order: agent panel, workspace active item, terminal panel.
+fn active_terminal_text(
+    workspace: &Entity<Workspace>,
+    window: Option<&Window>,
+    cx: &App,
+) -> Option<String> {
+    let terminal_panel_active = |cx: &App| {
+        workspace
+            .read(cx)
+            .panel::<TerminalPanel>(cx)
+            .and_then(|panel| {
+                panel.read(cx).pane().and_then(|pane| {
+                    pane.read(cx)
+                        .active_item()
+                        .and_then(|item| item.downcast::<TerminalView>())
+                })
+            })
+    };
+    let agent_panel_visible = |cx: &App| {
+        workspace
+            .read(cx)
+            .panel::<AgentPanel>(cx)
+            .and_then(|panel| panel.read(cx).visible_terminal_view().cloned())
+    };
+
+    let focused_terminal = window.and_then(|window| {
+        workspace
+            .read(cx)
+            .panel::<TerminalPanel>(cx)
+            .filter(|panel| panel.read(cx).focus_handle(cx).contains_focused(window, cx))
+            .and_then(|_| terminal_panel_active(cx))
+            .or_else(|| {
+                agent_panel_visible(cx).filter(|terminal| {
+                    terminal.focus_handle(cx).is_focused(window)
+                })
+            })
+    });
+
+    let terminal_view = focused_terminal
+        .or_else(|| agent_panel_visible(cx))
+        .or_else(|| {
+            workspace
+                .read(cx)
+                .active_item(cx)
+                .and_then(|item| item.act_as::<TerminalView>(cx))
+        })
+        .or_else(|| terminal_panel_active(cx))?;
+
+    Some(terminal_view.read(cx).terminal().read(cx).get_content())
 }
 
 /// A project skill's source is its worktree's root name.
@@ -933,6 +1119,7 @@ mod tests {
                 },
                 false,
                 http_client,
+                None,
                 cx,
             )
         });
@@ -994,6 +1181,7 @@ mod tests {
                 },
                 false,
                 http_client,
+                None,
                 cx,
             )
         });
@@ -1032,6 +1220,38 @@ mod tests {
         // Non-image extensions and paths with no extension.
         assert!(!is_raster_image_path(Path::new("/tmp/notes.txt")));
         assert!(!is_raster_image_path(Path::new("/tmp/README")));
+    }
+
+    #[test]
+    fn test_format_workspace_listing_sorts_and_caps() {
+        let listing =
+            format_workspace_listing(&["b.rs".to_string(), "a.rs".to_string(), "a.rs".to_string()]);
+        assert_eq!(listing, "Workspace files (2 shown):\na.rs\nb.rs\n");
+
+        let many: Vec<String> = (0..1500)
+            .map(|index| format!("file{index:04}.rs"))
+            .collect();
+        let listing = format_workspace_listing(&many);
+        assert!(listing.starts_with("Workspace files (1000 shown):\n"));
+        assert_eq!(listing.lines().count(), 1001);
+
+        let long_paths: Vec<String> = (0..100)
+            .map(|index| format!("{}/{}.rs", "x".repeat(600), index))
+            .collect();
+        let listing = format_workspace_listing(&long_paths);
+        assert!(listing.len() <= 50 * 1024, "byte cap: {}", listing.len());
+    }
+
+    #[test]
+    fn test_truncate_terminal_text_keeps_tail_on_char_boundary() {
+        assert_eq!(truncate_terminal_text("short", 50), "short");
+
+        let text = format!("{}END", "é".repeat(100));
+        let truncated = truncate_terminal_text(&text, 50);
+        assert!(truncated.starts_with(TERMINAL_TRUNCATED_MARKER));
+        assert!(truncated.ends_with("END"));
+        assert!(truncated.len() <= 50 + TERMINAL_TRUNCATED_MARKER.len());
+        assert!(truncated.is_char_boundary(truncated.len()));
     }
 
     #[test]

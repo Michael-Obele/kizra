@@ -117,6 +117,11 @@ impl SessionCapabilities {
                 PromptContextType::Skill,
                 PromptContextType::BranchDiff,
                 PromptContextType::ContextServer,
+                // Parsed unconditionally so `@workspace`/`@terminal` mode
+                // detection works; the fork toggle gates the actual
+                // completions in the completion provider.
+                PromptContextType::Workspace,
+                PromptContextType::Terminal,
             ]);
         }
         supported
@@ -1332,6 +1337,7 @@ impl MessageEditor {
                                 mention_uri.clone(),
                                 supports_images,
                                 http_client.clone(),
+                                Some(self.workspace.clone()),
                                 cx,
                             )
                         });

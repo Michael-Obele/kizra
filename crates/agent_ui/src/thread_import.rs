@@ -1,9 +1,9 @@
 use std::time::Duration;
 
 use acp_thread::AgentSessionListRequest;
-use agent::ThreadStore;
+use agent::{ThreadStore, ZED_AGENT_ID};
 use agent_client_protocol::v2::schema as acp;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use collections::{HashMap, HashSet};
 use db::kvp::Dismissable;
 use db::sqlez;
@@ -984,6 +984,129 @@ fn show_cross_channel_import_toast(
         .log_err();
 }
 
+// VS Code chat sessions cannot resume as Zed ACP sessions, so importing them
+// creates archived `ThreadMetadata` stubs only (title, folders, timestamps),
+// mirroring the archived rows produced by ACP import above.
+pub fn import_vscode_chat_sessions(_workspace: &mut Workspace, cx: &mut Context<Workspace>) {
+    let workspace_handle = cx.weak_entity();
+    if !kizra_fork::vscode_import::enabled(cx) {
+        show_vscode_import_toast(
+            &workspace_handle,
+            "VS Code session import is turned off in Kizra settings.",
+            false,
+            cx,
+        );
+        return;
+    }
+
+    let roots = kizra_fork::vscode_import::scan_roots(&paths::home_dir());
+    let scan_task = cx.background_spawn(async move {
+        let mut stubs = Vec::new();
+        let mut skipped = 0usize;
+        for root in &roots {
+            let scanned = kizra_fork::vscode_import::scan(root);
+            skipped += scanned.skipped;
+            stubs.extend(scanned.stubs);
+        }
+        (stubs, skipped)
+    });
+    cx.spawn(async move |_this, cx| {
+        let (stubs, skipped) = scan_task.await;
+        cx.update(|cx| {
+            let existing_sessions: HashSet<acp::SessionId> = ThreadMetadataStore::global(cx)
+                .read(cx)
+                .entries()
+                .filter_map(|metadata| metadata.session_id.clone())
+                .collect();
+            let threads = vscode_stubs_to_thread_metadata(stubs, existing_sessions);
+            let imported_count = threads.len();
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| store.save_all(threads, cx));
+            show_vscode_import_toast(
+                &workspace_handle,
+                &vscode_import_message(imported_count, skipped),
+                imported_count > 0,
+                cx,
+            );
+        })
+    })
+    .detach();
+}
+
+fn vscode_stubs_to_thread_metadata(
+    stubs: Vec<kizra_fork::vscode_import::VsCodeChatSessionStub>,
+    mut existing_sessions: HashSet<acp::SessionId>,
+) -> Vec<ThreadMetadata> {
+    let mut threads = Vec::new();
+    for stub in stubs {
+        if stub.folder_paths.is_empty() {
+            continue;
+        }
+        // Prefix with `vscode:` so the stub can never collide with a real
+        // ACP session id, and so opening it can be refused (see
+        // `load_agent_thread` in agent_panel.rs).
+        let session_id = acp::SessionId::new(format!("vscode:{}", stub.session_id));
+        if !existing_sessions.insert(session_id.clone()) {
+            continue;
+        }
+        let created_at = stub
+            .created_at
+            .and_then(DateTime::from_timestamp_millis);
+        let updated_at = stub
+            .updated_at
+            .and_then(DateTime::from_timestamp_millis)
+            .unwrap_or_else(|| created_at.unwrap_or_else(Utc::now));
+        threads.push(ThreadMetadata {
+            thread_id: ThreadId::new(),
+            session_id: Some(session_id),
+            agent_id: ZED_AGENT_ID.clone(),
+            title: stub.title.map(SharedString::from),
+            title_override: None,
+            updated_at,
+            created_at,
+            interacted_at: None,
+            worktree_paths: WorktreePaths::from_folder_paths(&stub.folder_paths),
+            remote_connection: None,
+            archived: true,
+        });
+    }
+    threads
+}
+
+fn vscode_import_message(imported_count: usize, skipped_count: usize) -> String {
+    let mut message = match imported_count {
+        0 => "No VS Code chat sessions found to import.".to_string(),
+        1 => "Imported 1 VS Code chat session as an archived thread.".to_string(),
+        count => format!("Imported {count} VS Code chat sessions as archived threads."),
+    };
+    if skipped_count > 0 {
+        message.push_str(&format!(" ({skipped_count} skipped unreadable files)"));
+    }
+    message
+}
+
+fn show_vscode_import_toast(
+    workspace: &WeakEntity<Workspace>,
+    message: &str,
+    success: bool,
+    cx: &mut App,
+) {
+    let message = message.to_string();
+    let status_toast = StatusToast::new(message, cx, |this, _cx| {
+        let this = if success {
+            this.icon(Icon::new(IconName::Check).color(Color::Success))
+        } else {
+            this.icon(Icon::new(IconName::Info).color(Color::Muted))
+        };
+        this.dismiss_button(true)
+    });
+
+    workspace
+        .update(cx, |workspace, cx| {
+            workspace.toggle_status_toast(status_toast, cx);
+        })
+        .log_err();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1219,6 +1342,48 @@ mod tests {
 
         assert_eq!(counts.get(&AgentId::new("agent-a")), Some(&1));
         assert_eq!(counts.get(&AgentId::new("agent-b")), Some(&1));
+    }
+
+    #[test]
+    fn test_vscode_stubs_become_archived_native_threads_with_dedupe() {
+        let stub = |session_id: &str, folder_paths: Vec<std::path::PathBuf>| {
+            kizra_fork::vscode_import::VsCodeChatSessionStub {
+                session_id: session_id.to_string(),
+                title: Some("Copilot chat".to_string()),
+                folder_paths,
+                created_at: Some(1736935200000),
+                updated_at: Some(1736938800000),
+            }
+        };
+
+        let existing = HashSet::from_iter(vec![acp::SessionId::new("vscode:already-there")]);
+        let threads = vscode_stubs_to_thread_metadata(
+            vec![
+                stub("already-there", vec![std::path::PathBuf::from("/project")]),
+                stub("no-folders", Vec::new()),
+                stub("new-one", vec![std::path::PathBuf::from("/project")]),
+            ],
+            existing,
+        );
+
+        assert_eq!(threads.len(), 1);
+        let thread = &threads[0];
+        assert!(thread.archived);
+        assert_eq!(
+            thread.session_id,
+            Some(acp::SessionId::new("vscode:new-one".to_string()))
+        );
+        assert_eq!(thread.agent_id.as_ref(), ZED_AGENT_ID.as_ref());
+        assert_eq!(thread.display_title().as_ref(), "Copilot chat");
+        assert_eq!(thread.remote_connection, None);
+        assert_eq!(
+            thread.created_at.and_then(|created| {
+                created.timestamp_millis().checked_sub(1736935200000)
+            }),
+            Some(0)
+        );
+        assert_eq!(thread.updated_at.timestamp_millis(), 1736938800000);
+        assert!(thread.references_folder_path(Path::new("/project")));
     }
 
     fn create_channel_db(
