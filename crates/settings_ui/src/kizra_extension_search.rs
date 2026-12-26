@@ -200,7 +200,7 @@ impl Render for ExtensionSearchModal {
                     .child(
                         Button::new(
                             (
-                                gpui::SharedString::from("kizra-extension-install"),
+                                gpui::ElementId::from("kizra-extension-install"),
                                 gpui::SharedString::from(extension.id.clone()),
                             ),
                             "Install",

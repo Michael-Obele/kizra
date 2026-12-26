@@ -1595,7 +1595,10 @@ impl SettingsPageItem {
                                     let on_select = row.on_select.clone();
                                     let option_id = option.id;
                                     Button::new(
-                                        (row_id.into(), option_id.into()),
+                                        (
+                                            gpui::ElementId::from(row_id.as_str()),
+                                            gpui::SharedString::from(option_id),
+                                        ),
                                         option.label,
                                     )
                                     .style(if is_selected {
