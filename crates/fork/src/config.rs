@@ -1,5 +1,6 @@
 //! Persisted boolean toggles for fork-owned features.
 
+use gpui::AppContext as _;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
