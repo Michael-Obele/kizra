@@ -142,6 +142,7 @@ Other entities can then register a callback to handle these events by doing `cx.
 - Every fork feature ships with an off switch: persisted, default on, and discoverable from the same surface where the feature appears. "Ask" being the off switch is not enough if nobody can find it.
 - No hop ladders for users: using or disabling a fork feature must take at most two interactions from where the user already is (command palette, settings page, or the feature's own surface). If it needs a modal chain, a JSON edit by hand, or leaving the current surface, the design is wrong.
 - No hop ladders for maintainers either: a fork feature must work through `kizra_fork::init` plus at most one named seam file per concern. Needing three or more upstream edits means stop and redesign the seam, not push on.
+- Every new Kizra addition must be registered in the Kizra settings page (`crates/fork/src/settings_page.rs`) with a persisted default-on, fail-closed toggle in `kizra-fork.json` and exposed via `<module>::enabled(cx)` / `<module>::set_enabled(bool, cx)`; a feature missing from that list fails review.
 
 ## Build guidelines
 

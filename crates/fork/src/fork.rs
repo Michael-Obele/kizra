@@ -5,7 +5,12 @@
 //! in CI, so an upstream sync cannot quietly grow the fork's patch surface.
 
 pub mod about;
+pub mod config;
+pub mod markdown_preview;
+pub mod new_thread_button;
 pub mod permissions;
+pub mod settings_page;
+pub mod vscode;
 
 pub use about::about_close_button;
 pub use permissions::permissions_button;
@@ -21,5 +26,8 @@ pub const FORK_NAME: &str = "Kizra";
 /// registers its own settings and checks its own enable flag where it is used,
 /// so a disabled feature costs nothing at startup.
 pub fn init(cx: &mut App) {
+    markdown_preview::init(cx);
     permissions::init(cx);
+    vscode::init(cx);
+    new_thread_button::init(cx);
 }

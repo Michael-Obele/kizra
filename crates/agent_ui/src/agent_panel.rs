@@ -6274,11 +6274,28 @@ impl AgentPanel {
         });
 
         let toolbar_content = {
-            let new_thread_menu = PopoverMenu::new("new_thread_menu")
-                .trigger_with_tooltip(
-                    IconButton::new("new_thread_menu_btn", IconName::Plus)
-                        .icon_size(IconSize::Small),
-                    {
+            let new_thread_menu = if kizra_fork::new_thread_button::enabled(cx) {
+                kizra_fork::new_thread_button::split_new_thread_button(
+                    cx.listener(|this, _: &gpui::ClickEvent, window, cx| {
+                        this.selected_agent = Agent::NativeAgent;
+                        this.activate_new_thread(true, AgentThreadSource::AgentPanel, window, cx);
+                    }),
+                    move |window, cx| new_thread_menu_builder(window, cx),
+                    self.new_thread_menu_handle.clone(),
+                    move |_window, cx| {
+                        Tooltip::for_action_in(
+                            "More New Thread Options",
+                            &ToggleNewThreadMenu,
+                            &focus_handle,
+                            cx,
+                        )
+                    },
+                )
+            } else {
+                PopoverMenu::new("new_thread_menu")
+                    .trigger_with_tooltip(
+                        IconButton::new("new_thread_menu_btn", IconName::Plus)
+                            .icon_size(IconSize::Small),
                         move |_window, cx| {
                             Tooltip::for_action_in(
                                 "New Thread\u{2026}",
@@ -6286,12 +6303,13 @@ impl AgentPanel {
                                 &focus_handle,
                                 cx,
                             )
-                        }
-                    },
-                )
-                .anchor(Anchor::TopRight)
-                .with_handle(self.new_thread_menu_handle.clone())
-                .menu(move |window, cx| new_thread_menu_builder(window, cx));
+                        },
+                    )
+                    .anchor(Anchor::TopRight)
+                    .with_handle(self.new_thread_menu_handle.clone())
+                    .menu(move |window, cx| new_thread_menu_builder(window, cx))
+                    .into_any_element()
+            };
 
             let sandbox_status = self
                 .active_conversation_view()

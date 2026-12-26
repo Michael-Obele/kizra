@@ -23,15 +23,16 @@ upstream = "zed-industries/zed"
 "crates/zed/src/zed/open_listener.rs" = { owner = "identity", max_lines = 8, reason = "Fork identity, app-id, socket and scheme strings." }
 "crates/zed/src/zed/open_url_modal.rs" = { owner = "identity", max_lines = 1, reason = "Fork identity, app-id, socket and scheme strings." }
 "crates/zed/src/zed/windows_only_instance.rs" = { owner = "identity", max_lines = 1, reason = "Fork identity, app-id, socket and scheme strings." }
-"Cargo.lock" = { owner = "deps", max_lines = 16, reason = "Workspace wiring for fork-owned code and the lockfile, including permissions presets dependencies." }
+"Cargo.lock" = { owner = "deps", max_lines = 21, reason = "Workspace wiring for fork-owned code and the lockfile, including permissions presets, VS Code extension host dependencies, the Kizra settings page, and Unix process-group cleanup." }
 "Cargo.toml" = { owner = "deps", max_lines = 2, reason = "Workspace wiring for fork-owned code and the lockfile." }
 "crates/agent_ui/Cargo.toml" = { owner = "deps", max_lines = 1, reason = "Workspace wiring for the fork-owned permissions button in the composer toolbar." }
+"crates/markdown_preview/Cargo.toml" = { owner = "deps", max_lines = 1, reason = "Workspace wiring for the fork-owned VS Code-parity markdown preview style." }
 "crates/zed/Cargo.toml" = { owner = "deps", max_lines = 17, reason = "Workspace wiring for fork-owned code and the lockfile." }
 "crates/auto_update/src/auto_update.rs" = { owner = "update", max_lines = 122, reason = "Updater repo, assets, install layout and retry handling." }
 "crates/github_releases/src/releases.rs" = { owner = "update", max_lines = 60, reason = "Updater repo, assets, install layout, retry handling, and newest-release selection by published_at." }
 "crates/title_bar/src/update_version.rs" = { owner = "update", max_lines = 3, reason = "Updater repo, assets, install layout and retry handling." }
 "crates/agent_ui/src/agent_configuration/configure_context_server_modal.rs" = { owner = "ui", max_lines = 1, reason = "Product-name strings renamed to Kizra." }
-"crates/agent_ui/src/agent_panel.rs" = { owner = "ui", max_lines = 1, reason = "Product-name strings renamed to Kizra." }
+"crates/agent_ui/src/agent_panel.rs" = { owner = "ui", max_lines = 31, reason = "Product-name strings renamed to Kizra; new-thread split button seam." }
 "crates/agent_ui/src/agent_ui.rs" = { owner = "ui", max_lines = 1, reason = "Product-name strings renamed to Kizra." }
 "crates/agent_ui/src/conversation_view.rs" = { owner = "ui", max_lines = 3, reason = "Product-facing Kizra strings." }
 "crates/agent_ui/src/conversation_view/thread_view.rs" = { owner = "ui", max_lines = 5, reason = "Product-name strings renamed to Kizra; permissions preset button in composer toolbar (button lives in kizra_fork)." }
@@ -45,7 +46,8 @@ upstream = "zed-industries/zed"
 "crates/settings_ui/src/pages/sandbox_settings.rs" = { owner = "ui", max_lines = 1, reason = "Product-name strings renamed to Kizra." }
 "crates/settings_ui/src/pages/skill_creator.rs" = { owner = "ui", max_lines = 1, reason = "Product-name strings renamed to Kizra." }
 "crates/settings_ui/src/pages/tool_permissions_setup.rs" = { owner = "ui", max_lines = 1, reason = "Product-name strings renamed to Kizra." }
-"crates/settings_ui/src/settings_ui.rs" = { owner = "ui", max_lines = 1, reason = "Product-name strings renamed to Kizra." }
+"crates/settings_ui/src/settings_ui.rs" = { owner = "ui", max_lines = 40, reason = "Product-name strings renamed to Kizra; Kizra settings page wiring." }
+"crates/settings_ui/Cargo.toml" = { owner = "deps", max_lines = 1, reason = "Workspace wiring for the Kizra settings page." }
 "crates/title_bar/src/collab.rs" = { owner = "ui", max_lines = 1, reason = "Product-name strings renamed to Kizra." }
 "crates/icons/src/icons.rs" = { owner = "ui", max_lines = 1, reason = "Shield icon variant for the permissions button." }
 "crates/agent_ui/src/system_notifications.rs" = { owner = "ui", max_lines = 1, reason = "Product-facing Kizra strings." }
@@ -56,6 +58,7 @@ upstream = "zed-industries/zed"
 "crates/onboarding/src/onboarding.rs" = { owner = "ui", max_lines = 1, reason = "Product-facing Kizra strings." }
 "crates/title_bar/src/title_bar.rs" = { owner = "ui", max_lines = 3, reason = "Product-facing Kizra strings." }
 "crates/util/src/util.rs" = { owner = "ui", max_lines = 3, reason = "Product-facing Kizra strings." }
+"crates/markdown_preview/src/markdown_preview_view.rs" = { owner = "ui", max_lines = 1, reason = "Apply the fork-owned VS Code-parity markdown preview style behind one call." }
 "crates/zed/src/main.rs" = { owner = "ui", max_lines = 5, reason = "Product-facing Kizra strings." }
 "crates/zed/src/zed.rs" = { owner = "ui", max_lines = 16, reason = "Product-facing Kizra strings; About close button from kizra_fork::about_close_button." }
 "crates/zed/src/zed/app_menus.rs" = { owner = "ui", max_lines = 4, reason = "Product-facing Kizra strings." }
@@ -73,7 +76,7 @@ upstream = "zed-industries/zed"
 "script/uninstall.sh" = { owner = "packaging", max_lines = 15, reason = "Packaging paths, app ids and artifact names." }
 ".github/workflows/mcp-nightly.yml" = { owner = "ci", max_lines = 44, reason = "Fork repo slug, build guards, artifact names, sccache/R2 cache wiring, and trigger wiring." }
 ".github/workflows/sync-upstream.yml" = { owner = "ci", max_lines = 1, reason = "Fork repo slug, build guards and artifact names." }
-"AGENTS.md" = { owner = "docs", max_lines = 11, reason = "Fork injection rules." }
+"AGENTS.md" = { owner = "docs", max_lines = 12, reason = "Fork injection rules and the Kizra settings-registry rule." }
 "README.md" = { owner = "docs", max_lines = 2, reason = "Fork documentation and sync policy." }
 "docs/fork-sync.md" = { owner = "docs", max_lines = 8, reason = "Fork documentation and sync policy." }
 "docs/nightly-update-lag.md" = { owner = "docs", max_lines = 3, reason = "Fork documentation and sync policy." }

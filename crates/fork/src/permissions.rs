@@ -6,7 +6,8 @@ use gpui::{Action, App, ReadGlobal};
 use settings::{Settings, SettingsStore, ToolPermissionMode};
 use ui::{ContextMenu, PopoverMenu, Tooltip, prelude::*};
 
-const FORK_CONFIG_FILE: &str = "kizra-fork.json";
+use crate::config;
+
 const PRESETS_ENABLED_KEY: &str = "permissions_presets_enabled";
 
 const AUTOPILOT_EDIT_TOOLS: [&str; 5] = [
@@ -262,117 +263,32 @@ pub fn permissions_button(cx: &App) -> impl IntoElement {
         })
 }
 
-fn config_file_path() -> std::path::PathBuf {
-    paths::config_dir().join(FORK_CONFIG_FILE)
+pub fn enabled(cx: &App) -> bool {
+    presets_enabled(cx)
 }
 
-fn merge_presets_enabled(existing: &str, enabled: bool) -> Option<String> {
-    let mut object: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_str(existing).ok()?;
-    object.insert(
-        PRESETS_ENABLED_KEY.to_string(),
-        serde_json::Value::Bool(enabled),
-    );
-    serde_json::to_string_pretty(&object).ok()
-}
-
-fn parse_presets_enabled(contents: &str) -> bool {
-    let value: serde_json::Value = match serde_json::from_str(contents) {
-        Ok(value) => value,
-        Err(error) => {
-            log::warn!("kizra-fork: invalid {FORK_CONFIG_FILE}: {error}");
-            return false;
-        }
-    };
-    let object = match value.as_object() {
-        Some(object) => object,
-        None => {
-            log::warn!("kizra-fork: invalid {FORK_CONFIG_FILE}: expected a JSON object");
-            return false;
-        }
-    };
-    match object.get(PRESETS_ENABLED_KEY) {
-        Some(value) => match value.as_bool() {
-            Some(enabled) => enabled,
-            None => {
-                log::warn!("kizra-fork: invalid {FORK_CONFIG_FILE}: expected a boolean");
-                false
-            }
-        },
-        None => true,
-    }
-}
-
-fn load_presets_enabled() -> bool {
-    let path = config_file_path();
-    match std::fs::read_to_string(&path) {
-        Ok(contents) => parse_presets_enabled(&contents),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-        Err(error) => {
-            log::warn!("kizra-fork: failed to read {}: {error}", path.display());
-            false
-        }
-    }
-}
-
-fn save_presets_enabled(enabled: bool) -> bool {
-    let path = config_file_path();
-    if let Err(error) = std::fs::create_dir_all(paths::config_dir()) {
-        log::warn!("kizra-fork: failed to create config dir: {error}");
+pub fn set_enabled(enabled: bool, cx: &mut App) -> bool {
+    if !config::save_bool(PRESETS_ENABLED_KEY, enabled) {
+        log::warn!("kizra-fork: failed to persist {}", PRESETS_ENABLED_KEY);
+        config::notify_save_error(cx);
         return false;
     }
-    let existing = match std::fs::read_to_string(&path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "{}".to_string(),
-        Err(error) => {
-            log::warn!("kizra-fork: failed to read {}: {error}", path.display());
-            return false;
-        }
-    };
-    let contents = match merge_presets_enabled(&existing, enabled) {
-        Some(contents) => contents,
-        None => {
-            log::warn!("kizra-fork: invalid {FORK_CONFIG_FILE}, replacing it");
-            match merge_presets_enabled("{}", enabled) {
-                Some(contents) => contents,
-                None => return false,
-            }
-        }
-    };
-    // Rename over the target so a crash mid-write cannot leave a truncated config.
-    let tmp_path = path.with_file_name(format!("{FORK_CONFIG_FILE}.tmp"));
-    if let Err(error) = std::fs::write(&tmp_path, contents) {
-        log::warn!(
-            "kizra-fork: failed to write {}: {error}",
-            tmp_path.display()
-        );
-        return false;
-    }
-    if let Err(error) = std::fs::rename(&tmp_path, &path) {
-        log::warn!(
-            "kizra-fork: failed to rename {} to {}: {error}",
-            tmp_path.display(),
-            path.display()
-        );
-        return false;
-    }
+    cx.global_mut::<PresetsEnabled>().0 = enabled;
+    cx.refresh_windows();
     true
 }
 
-fn set_presets_enabled(enabled: bool, cx: &mut App) {
-    if save_presets_enabled(enabled) {
-        cx.global_mut::<PresetsEnabled>().0 = enabled;
-        cx.refresh_windows();
-    }
-}
-
 pub fn init(cx: &mut App) {
-    cx.set_global(PresetsEnabled(load_presets_enabled()));
+    cx.set_global(PresetsEnabled(config::load_bool(PRESETS_ENABLED_KEY)));
     cx.on_action(|_: &AskPermissions, cx| apply_preset(PermissionPreset::Ask, cx));
     cx.on_action(|_: &AllowAllPermissions, cx| apply_preset(PermissionPreset::AllowAll, cx));
     cx.on_action(|_: &AutopilotPermissions, cx| apply_preset(PermissionPreset::Autopilot, cx));
-    cx.on_action(|_: &DisablePermissionPresets, cx| set_presets_enabled(false, cx));
-    cx.on_action(|_: &EnablePermissionPresets, cx| set_presets_enabled(true, cx));
+    cx.on_action(|_: &DisablePermissionPresets, cx| {
+        set_enabled(false, cx);
+    });
+    cx.on_action(|_: &EnablePermissionPresets, cx| {
+        set_enabled(true, cx);
+    });
 }
 
 #[cfg(test)]
@@ -404,6 +320,8 @@ mod tests {
             PermissionPreset::Custom
         );
     }
+
+    #[test]
     fn test_current_preset_all_owned_allows_is_autopilot() {
         let total = AUTOPILOT_EDIT_TOOLS.len();
         assert_eq!(
@@ -559,28 +477,31 @@ mod tests {
 
     #[test]
     fn test_merge_presets_enabled_preserves_other_keys() {
-        let merged = merge_presets_enabled(
+        let merged = config::merge_bool(
             r#"{"other": 42, "permissions_presets_enabled": true}"#,
+            PRESETS_ENABLED_KEY,
             false,
         )
         .expect("valid JSON merges");
         let value: serde_json::Value = serde_json::from_str(&merged).expect("merged JSON");
         assert_eq!(value["other"], 42);
         assert_eq!(value[PRESETS_ENABLED_KEY], false);
-        assert!(merge_presets_enabled("not json", false).is_none());
+        assert!(config::merge_bool("not json", PRESETS_ENABLED_KEY, false).is_none());
     }
 
     #[test]
     fn test_presets_enabled_defaults_on_for_missing_key_and_fails_closed_on_invalid_json() {
-        assert!(parse_presets_enabled("{}"));
-        assert!(!parse_presets_enabled("not json"));
-        assert!(!parse_presets_enabled("[]"));
-        assert!(!parse_presets_enabled(
-            r#"{"permissions_presets_enabled": "false"}"#
+        assert!(config::parse_bool("{}", PRESETS_ENABLED_KEY));
+        assert!(!config::parse_bool("not json", PRESETS_ENABLED_KEY));
+        assert!(!config::parse_bool("[]", PRESETS_ENABLED_KEY));
+        assert!(!config::parse_bool(
+            r#"{"permissions_presets_enabled": "false"}"#,
+            PRESETS_ENABLED_KEY
         ));
         for enabled in [true, false] {
-            let contents = merge_presets_enabled("{}", enabled).expect("valid JSON");
-            assert_eq!(parse_presets_enabled(&contents), enabled);
+            let contents =
+                config::merge_bool("{}", PRESETS_ENABLED_KEY, enabled).expect("valid JSON");
+            assert_eq!(config::parse_bool(&contents, PRESETS_ENABLED_KEY), enabled);
         }
     }
 }

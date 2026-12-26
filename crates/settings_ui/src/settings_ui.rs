@@ -2595,6 +2595,7 @@ impl SettingsWindow {
     fn build_ui(&mut self, window: &mut Window, cx: &mut Context<SettingsWindow>) {
         if self.pages.is_empty() {
             self.pages = page_data::settings_data(cx);
+            self.pages.push(kizra_settings_page(cx));
             self.build_navbar(cx);
             self.setup_navbar_focus_subscriptions(window, cx);
             self.build_content_handles(window, cx);
@@ -4744,6 +4745,44 @@ impl Render for SettingsWindow {
             window,
             cx,
         )
+    }
+}
+
+fn kizra_settings_page(cx: &App) -> SettingsPage {
+    let mut items = vec![SettingsPageItem::SectionHeader("Kizra Additions")];
+    for row in kizra_fork::settings_page::rows(cx) {
+        let row_id = row.id;
+        items.push(SettingsPageItem::ActionLink(ActionLink {
+            title: row.title.into(),
+            description: Some(row.description.into()),
+            button_text: row.button_text().into(),
+            on_click: Arc::new(move |settings_window, _window, cx| {
+                if !kizra_fork::settings_page::toggle(row_id, cx) {
+                    return;
+                }
+                let rows = kizra_fork::settings_page::rows(cx);
+                for item in settings_window
+                    .pages
+                    .iter_mut()
+                    .filter(|page| page.title == "Kizra")
+                    .flat_map(|page| page.items.iter_mut())
+                {
+                    let SettingsPageItem::ActionLink(link) = item else {
+                        continue;
+                    };
+                    let link_title: &str = link.title.as_ref();
+                    if let Some(row) = rows.iter().find(|row| row.title == link_title) {
+                        link.button_text = row.button_text().into();
+                    }
+                }
+                cx.refresh_windows();
+            }),
+            files: USER,
+        }));
+    }
+    SettingsPage {
+        title: "Kizra",
+        items: items.into_boxed_slice(),
     }
 }
 

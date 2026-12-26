@@ -1111,6 +1111,7 @@ impl MarkdownPreviewView {
 
         let markdown_style =
             MarkdownStyle::themed_with_overrides(MarkdownFont::Preview, theme, window, cx);
+        let markdown_style = kizra_fork::markdown_preview::apply_style(markdown_style, cx);
 
         let mut markdown_element = MarkdownElement::new(self.markdown.clone(), markdown_style)
             .input_focus_handle(self.focus_handle.clone())
