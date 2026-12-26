@@ -4,8 +4,8 @@ use gpui::App;
 
 use crate::{
     chat_participants, chat_sticky, checkpoints, copilotignore, custom_agents, markdown_preview,
-    new_thread_button, permissions, prompt_files, skills_dirs, slash_prompts, vscode,
-    vscode_import,
+    markdown_preview_css, new_thread_button, permissions, prompt_files, skills_dirs, slash_prompts,
+    vscode, vscode_import,
 };
 
 pub struct SettingsRow {
@@ -29,7 +29,7 @@ struct Feature {
     set_enabled: fn(bool, &mut App) -> bool,
 }
 
-const FEATURES: [Feature; 14] = [
+const FEATURES: [Feature; 15] = [
     Feature {
         id: "permissions_presets_enabled",
         title: "Permission Presets",
@@ -43,6 +43,13 @@ const FEATURES: [Feature; 14] = [
         description: "Uses VS Code 1.151.1 typography and preview spacing.",
         is_enabled: markdown_preview::enabled,
         set_enabled: markdown_preview::set_enabled,
+    },
+    Feature {
+        id: "markdown_custom_css_enabled",
+        title: "Markdown Custom CSS",
+        description: "Applies markdown.styles CSS from .vscode/settings.json in trusted workspaces.",
+        is_enabled: markdown_preview_css::enabled,
+        set_enabled: markdown_preview_css::set_enabled,
     },
     Feature {
         id: "markdown_in_tab_preview_enabled",
@@ -174,6 +181,7 @@ mod tests {
                 "chat_slash_prompts_enabled",
                 "chat_sticky_scroll_enabled",
                 "chat_vscode_import_enabled",
+                "markdown_custom_css_enabled",
                 "markdown_in_tab_preview_enabled",
                 "markdown_preview_parity_enabled",
                 "new_thread_split_button_enabled",
@@ -223,6 +231,7 @@ mod tests {
     fn test_feature_lookup_uses_ids_not_titles() {
         assert!(feature("permissions_presets_enabled").is_some());
         assert!(feature("markdown_preview_parity_enabled").is_some());
+        assert!(feature("markdown_custom_css_enabled").is_some());
         assert!(feature("markdown_in_tab_preview_enabled").is_some());
         assert!(feature("vscode_extensions_enabled").is_some());
         assert!(feature("new_thread_split_button_enabled").is_some());
@@ -235,7 +244,7 @@ mod tests {
         assert!(feature("chat_custom_agents_enabled").is_some());
         assert!(feature("chat_participants_enabled").is_some());
         assert!(feature("chat_checkpoints_enabled").is_some());
-        assert_eq!(FEATURES.len(), 14);
+        assert_eq!(FEATURES.len(), 15);
         assert!(feature("Permission Presets").is_none());
         assert!(feature("").is_none());
     }

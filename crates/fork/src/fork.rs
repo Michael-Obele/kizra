@@ -12,6 +12,7 @@ pub mod config;
 pub mod copilotignore;
 pub mod custom_agents;
 pub mod markdown_preview;
+pub mod markdown_preview_css;
 pub mod new_thread_button;
 pub mod permissions;
 pub mod prompt_files;
@@ -36,6 +37,7 @@ pub const FORK_NAME: &str = "Kizra";
 /// so a disabled feature costs nothing at startup.
 pub fn init(cx: &mut App) {
     markdown_preview::init(cx);
+    markdown_preview_css::init(cx);
     permissions::init(cx);
     vscode::init(cx);
     new_thread_button::init(cx);

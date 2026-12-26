@@ -8,9 +8,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const FORK_CONFIG_FILE: &str = "kizra-fork.json";
 const MAX_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
 const FORK_CONFIG_BACKUP_FILE: &str = "kizra-fork.json.corrupt";
-const KNOWN_TOGGLE_KEYS: [&str; 14] = [
+const KNOWN_TOGGLE_KEYS: [&str; 15] = [
     "permissions_presets_enabled",
     "markdown_preview_parity_enabled",
+    "markdown_custom_css_enabled",
     "markdown_in_tab_preview_enabled",
     "vscode_extensions_enabled",
     "new_thread_split_button_enabled",
@@ -372,7 +373,8 @@ mod tests {
         assert!(KNOWN_TOGGLE_KEYS.contains(&"chat_custom_agents_enabled"));
         assert!(KNOWN_TOGGLE_KEYS.contains(&"chat_participants_enabled"));
         assert!(KNOWN_TOGGLE_KEYS.contains(&"chat_checkpoints_enabled"));
-        assert_eq!(KNOWN_TOGGLE_KEYS.len(), 14);
+        assert!(KNOWN_TOGGLE_KEYS.contains(&"markdown_custom_css_enabled"));
+        assert_eq!(KNOWN_TOGGLE_KEYS.len(), 15);
         let contents = r#"{"permissions_presets_enabled": "false"}"#;
         for key in KNOWN_TOGGLE_KEYS {
             assert!(!parse_bool(contents, key), "{key} should fail closed");

@@ -25,9 +25,11 @@ use markdown::{
     CodeBlockRenderer, CopyButtonVisibility, Markdown, MarkdownElement, MarkdownFont,
     MarkdownOptions, MarkdownStyle, filter_non_rendered_matches,
 };
+use notifications::status_toast::StatusToast;
 use project::search::SearchQuery;
+use project::trusted_worktrees::TrustedWorktrees;
 use project::{Project, ProjectPath, image_store};
-use settings::{FrontMatterMode, SeedQuerySetting, Settings, update_settings_file};
+use settings::{FrontMatterMode, SeedQuerySetting, Settings, WorktreeId, update_settings_file};
 use theme::{SystemAppearance, Theme, ThemeRegistry};
 use theme_settings::ThemeSettings;
 use ui::utils::WithRemSize;
@@ -43,7 +45,7 @@ use util::{
 use workspace::item::{
     Item, ItemBufferKind, ItemHandle, SaveOptions, SerializableItem, TabContentParams,
 };
-use workspace::notifications::{NotifyResultExt, NotifyTaskExt};
+use workspace::notifications::{NotificationId, NotifyResultExt, NotifyTaskExt};
 use workspace::path_link::{PathMatching, resolve_open_target};
 use workspace::searchable::{
     Direction, SearchEvent, SearchOptions, SearchToken, SearchableItem, SearchableItemHandle,
@@ -84,6 +86,11 @@ pub struct MarkdownPreviewView {
     scroll_handle: ScrollHandle,
     image_cache: Entity<RetainAllImageCache>,
     base_directory: Option<PathBuf>,
+    /// Directory captured when the currently displayed markdown content was
+    /// scheduled, so image resolution cannot race a later editor switch.
+    content_base_directory: Option<PathBuf>,
+    /// Custom-CSS notice strings already shown as toasts in this view.
+    shown_css_notices: HashSet<String>,
     pending_update_task: Option<Task<Result<()>>>,
     hovered_url: Option<SharedString>,
     mode: MarkdownPreviewMode,
@@ -139,6 +146,56 @@ fn toggled_mode(mode: MarkdownPreviewMode) -> MarkdownPreviewMode {
         _ => MarkdownPreviewMode::Locked,
     }
 }
+
+/// Whether remote (http/https) preview images may load. This is a workspace
+/// trust decision, not a parity-style decision. Decision matrix:
+///
+/// | TrustedWorktrees global | containing worktree | result |
+/// | --- | --- | --- |
+/// | absent | any | false (fail closed) |
+/// | present | found | `can_trust` answer (checked first, see caller) |
+/// | present | not found | false (fail closed) |
+fn remote_images_allowed_for(
+    _has_restricted_worktrees: bool,
+    worktree_trusted: Option<bool>,
+    global_present: bool,
+) -> bool {
+    match (global_present, worktree_trusted) {
+        (false, _) => false,
+        (true, Some(trusted)) => trusted,
+        (true, None) => false,
+    }
+}
+
+/// The worktree containing the previewed content, for trust checks and for
+/// bounding fork custom-CSS discovery to that worktree's root.
+struct ContainingWorktree {
+    /// CSS root: the worktree directory, or the parent directory for a
+    /// single-file worktree (whose snapshot root is the file itself).
+    root: PathBuf,
+    id: WorktreeId,
+    is_local: bool,
+}
+
+fn is_remote_image_url(dest_url: &str) -> bool {
+    dest_url.starts_with("http://") || dest_url.starts_with("https://")
+}
+
+/// `file:`, `javascript:`, `vbscript:`, `data:`, `ms-appx:` and
+/// `ms-appxml:` preview links are refused outright; everything else keeps
+/// the existing open path.
+fn is_blocked_preview_scheme(url: &str) -> bool {
+    let trimmed = url.trim_start_matches(|c: char| c.is_ascii_whitespace() || c.is_control());
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("file:")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("vbscript:")
+        || lower.starts_with("data:")
+        || lower.starts_with("ms-appx:")
+        || lower.starts_with("ms-appxml:")
+}
+
+struct BlockedPreviewScheme;
 
 struct EditorState {
     editor: Entity<Editor>,
@@ -501,6 +558,8 @@ impl MarkdownPreviewView {
                 scroll_handle: ScrollHandle::new(),
                 image_cache: RetainAllImageCache::new(cx),
                 base_directory: None,
+                content_base_directory: None,
+                shown_css_notices: HashSet::new(),
                 pending_update_task: None,
                 hovered_url: None,
                 mode,
@@ -687,6 +746,7 @@ impl MarkdownPreviewView {
         );
 
         self.base_directory = Self::get_folder_for_active_editor(editor.read(cx), cx);
+        self.content_base_directory = None;
         self.hovered_url = None;
         self.active_editor = Some(EditorState {
             editor,
@@ -802,6 +862,12 @@ impl MarkdownPreviewView {
 
             view.update(cx, move |view, cx| {
                 if let Some((contents, selection_start)) = update {
+                    // Capture the base directory from the same editor whose
+                    // contents are being applied, at the moment they land, so
+                    // renders never pair new content with a stale base (or
+                    // vice versa).
+                    view.content_base_directory =
+                        Self::get_folder_for_active_editor(editor.read(cx), cx);
                     view.hovered_url = None;
                     view.markdown.update(cx, |markdown, cx| {
                         markdown.reset(contents, cx);
@@ -1012,6 +1078,98 @@ impl MarkdownPreviewView {
             .and_then(|project| project.read(cx).absolute_path(&project_path, cx))
             .or_else(|| file.as_local().map(|file| file.abs_path(cx)))?;
         absolute_path.parent().map(Path::to_path_buf)
+    }
+
+    /// The worktree containing the captured content directory. A single-file
+    /// worktree matches when its file path starts with the content directory
+    /// (the directory is the file's parent).
+    fn containing_worktree(&self, cx: &App) -> Option<ContainingWorktree> {
+        let base_directory = self.content_base_directory.as_deref()?;
+        let workspace = self.workspace.upgrade()?;
+        let project = workspace.read(cx).project().clone();
+        let mut best: Option<ContainingWorktree> = None;
+        for worktree in project.read(cx).worktrees(cx) {
+            let snapshot = worktree.read(cx);
+            let abs_root = snapshot.abs_path().to_path_buf();
+            let contains = base_directory.starts_with(&abs_root)
+                || (snapshot.is_single_file() && abs_root.starts_with(base_directory));
+            if !contains {
+                continue;
+            }
+            let root = if snapshot.is_single_file() {
+                abs_root.parent().map(Path::to_path_buf).unwrap_or(abs_root)
+            } else {
+                abs_root
+            };
+            let candidate = ContainingWorktree {
+                root,
+                id: snapshot.id(),
+                is_local: snapshot.as_local().is_some(),
+            };
+            let wins = match &best {
+                None => true,
+                Some(current) => {
+                    candidate.root.components().count() > current.root.components().count()
+                }
+            };
+            if wins {
+                best = Some(candidate);
+            }
+        }
+        best
+    }
+
+    /// Trust decision for remote preview images and fork custom CSS (both
+    /// read beyond the previewed file). `can_trust` is consulted first
+    /// whenever a containing worktree and the TrustedWorktrees global exist,
+    /// regardless of whether restricted worktrees are currently recorded;
+    /// its first-check side effect (restricting an unknown worktree) is the
+    /// same one the agent skills filter relies on.
+    fn remote_images_allowed_with(
+        &self,
+        containing_worktree: Option<&ContainingWorktree>,
+        cx: &App,
+    ) -> bool {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return remote_images_allowed_for(false, None, false);
+        };
+        let project = workspace.read(cx).project().clone();
+        let worktree_store = project.read(cx).worktree_store();
+        let Some(trusted_worktrees) = TrustedWorktrees::try_get_global(cx) else {
+            return remote_images_allowed_for(false, None, false);
+        };
+        let has_restricted_worktrees =
+            TrustedWorktrees::has_restricted_worktrees(&worktree_store, cx);
+        let worktree_trusted = containing_worktree.map(|containing| {
+            trusted_worktrees.update(cx, |trusted_worktrees, cx| {
+                trusted_worktrees.can_trust(&worktree_store, containing.id, cx)
+            })
+        });
+        remote_images_allowed_for(has_restricted_worktrees, worktree_trusted, true)
+    }
+
+    /// Show each not-yet-shown custom-CSS notice once per view as a status
+    /// toast (pattern: agent_ui thread import toasts).
+    fn show_css_notices(&mut self, notices: Vec<String>, cx: &mut App) {
+        if self.shown_css_notices.len() >= 64 {
+            self.shown_css_notices.clear();
+        }
+        let fresh_notices: Vec<String> = notices
+            .into_iter()
+            .filter(|notice| self.shown_css_notices.insert(notice.clone()))
+            .collect();
+        if fresh_notices.is_empty() {
+            return;
+        }
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let status_toast = StatusToast::new(fresh_notices.join("\n"), cx, |this, _cx| {
+            this.dismiss_button(true)
+        });
+        workspace.update(cx, |workspace, cx| {
+            workspace.toggle_status_toast(status_toast, cx);
+        });
     }
 
     fn project_path_for_active_editor(editor: &Editor, cx: &App) -> Option<ProjectPath> {
@@ -1312,11 +1470,11 @@ impl MarkdownPreviewView {
     }
 
     fn render_markdown_element(
-        &self,
+        &mut self,
         theme: &Arc<Theme>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> MarkdownElement {
+    ) -> (MarkdownElement, Option<Option<Pixels>>) {
         let active_editor = self
             .active_editor
             .as_ref()
@@ -1337,7 +1495,39 @@ impl MarkdownPreviewView {
 
         let markdown_style =
             MarkdownStyle::themed_with_overrides(MarkdownFont::Preview, theme, window, cx);
-        let markdown_style = kizra_fork::markdown_preview::apply_style(markdown_style, cx);
+        let mut markdown_style = kizra_fork::markdown_preview::apply_style(markdown_style, cx);
+        let containing_worktree = self.containing_worktree(cx);
+        let remote_images_allowed =
+            self.remote_images_allowed_with(containing_worktree.as_ref(), cx);
+        let mut css_max_width_override: Option<Option<Pixels>> = None;
+        if kizra_fork::markdown_preview::enabled(cx)
+            && kizra_fork::markdown_preview_css::enabled(cx)
+            && remote_images_allowed
+        {
+            // Remote worktrees have no local files to read; discovery is
+            // bound to the containing worktree root only.
+            let worktree_root = containing_worktree
+                .as_ref()
+                .filter(|worktree| worktree.is_local)
+                .map(|worktree| worktree.root.clone());
+            let loaded = kizra_fork::markdown_preview_css::custom_css_for_preview(
+                self.content_base_directory
+                    .as_deref()
+                    .unwrap_or_else(|| Path::new("")),
+                worktree_root.as_deref(),
+                cx,
+            );
+            self.show_css_notices(loaded.notices, cx);
+            if let Some(custom_css) = loaded.css {
+                if let Some(max_width_override) = custom_css.max_width_override {
+                    css_max_width_override = Some(max_width_override.map(px));
+                }
+                kizra_fork::markdown_preview_css::apply_custom_css(
+                    &mut markdown_style,
+                    &custom_css,
+                );
+            }
+        }
 
         let mut markdown_element = MarkdownElement::new(self.markdown.clone(), markdown_style)
             .input_focus_handle(self.focus_handle.clone())
@@ -1349,8 +1539,11 @@ impl MarkdownPreviewView {
             .scroll_handle(self.scroll_handle.clone())
             .show_root_block_markers()
             .image_resolver({
-                let base_directory = self.base_directory.clone();
+                let base_directory = self.content_base_directory.clone();
                 move |dest_url, cx| {
+                    if is_remote_image_url(dest_url) && !remote_images_allowed {
+                        return None;
+                    }
                     resolve_preview_image(
                         dest_url,
                         base_directory.as_deref(),
@@ -1365,7 +1558,10 @@ impl MarkdownPreviewView {
             .on_url_click({
                 let view_handle = cx.entity().downgrade();
                 let workspace = self.workspace.clone();
-                let base_directory = self.base_directory.clone();
+                let base_directory = self
+                    .content_base_directory
+                    .clone()
+                    .or_else(|| self.base_directory.clone());
                 move |url, window, cx| {
                     handle_url_click(
                         url,
@@ -1435,7 +1631,7 @@ impl MarkdownPreviewView {
                 });
         }
 
-        markdown_element
+        (markdown_element, css_max_width_override)
     }
 
     fn apply_checkbox_toggle_to_editor(
@@ -1546,6 +1742,27 @@ fn open_preview_url(
     cx: &mut App,
 ) {
     let decoded_path = urlencoding::decode(&url).unwrap_or_else(|_| Cow::Borrowed(&url));
+
+    if is_blocked_preview_scheme(&decoded_path) {
+        let message = format!("Cannot open link: {decoded_path} (blocked scheme)");
+        if let Some(workspace) = workspace.upgrade() {
+            workspace.update(cx, |workspace, cx| {
+                workspace.show_notification(
+                    NotificationId::unique::<BlockedPreviewScheme>(),
+                    cx,
+                    |cx| {
+                        cx.new(|cx| {
+                            workspace::notifications::simple_message_notification::MessageNotification::new(
+                                message,
+                                cx,
+                            )
+                        })
+                    },
+                );
+            });
+        }
+        return;
+    }
 
     // Only `://` URLs skip local handling (a scheme check would misclassify `main.rs:2`); ambiguous links like `tel:123` are tried as files first, then fall back to the URL handler.
     if !decoded_path.contains("://") {
@@ -2228,9 +2445,16 @@ impl Render for MarkdownPreviewView {
                         .restrict_scroll_to_axis()
                         .p_4()
                         .child({
-                            let markdown_element = self.render_markdown_element(&theme, window, cx);
+                            let (markdown_element, css_max_width_override) =
+                                self.render_markdown_element(&theme, window, cx);
                             let markdown = self.markdown.clone();
-                            let max_width = MarkdownPreviewSettings::get_global(cx).max_width;
+                            // A CSS body max-width overrides the settings cap;
+                            // CSS `none` removes the cap entirely (spec §5).
+                            let max_width = match css_max_width_override {
+                                Some(Some(css_max_width)) => Some(css_max_width),
+                                Some(None) => None,
+                                None => MarkdownPreviewSettings::get_global(cx).max_width,
+                            };
                             let content = right_click_menu("markdown-preview-context-menu")
                                 .trigger(move |_, _, _| markdown_element)
                                 .maybe_menu(move |window, cx| {
@@ -2645,8 +2869,9 @@ mod tests {
     };
 
     use super::{
-        MarkdownPreviewMode, MarkdownPreviewView, open_preview_url, reset_persisted_font_size,
-        should_move_editor_selection, toggled_mode,
+        MarkdownPreviewMode, MarkdownPreviewView, is_blocked_preview_scheme, open_preview_url,
+        remote_images_allowed_for, reset_persisted_font_size, should_move_editor_selection,
+        toggled_mode,
     };
 
     #[gpui::test]
@@ -2816,6 +3041,44 @@ mod tests {
             toggled_mode(MarkdownPreviewMode::Locked),
             MarkdownPreviewMode::Default
         );
+    }
+
+    #[test]
+    fn remote_images_allowed_decision_matrix() {
+        // Global present, worktree found: the can_trust answer decides,
+        // regardless of has_restricted_worktrees.
+        assert!(remote_images_allowed_for(false, Some(true), true));
+        assert!(remote_images_allowed_for(true, Some(true), true));
+        assert!(!remote_images_allowed_for(false, Some(false), true));
+        assert!(!remote_images_allowed_for(true, Some(false), true));
+        // Global present, no containing worktree: fail closed always.
+        assert!(!remote_images_allowed_for(false, None, true));
+        assert!(!remote_images_allowed_for(true, None, true));
+        // Global absent: fail closed in every combination.
+        assert!(!remote_images_allowed_for(false, None, false));
+        assert!(!remote_images_allowed_for(true, None, false));
+        assert!(!remote_images_allowed_for(false, Some(true), false));
+        assert!(!remote_images_allowed_for(true, Some(true), false));
+    }
+
+    #[test]
+    fn blocked_preview_schemes_are_refused() {
+        assert!(is_blocked_preview_scheme("file:///etc/passwd"));
+        assert!(is_blocked_preview_scheme("FILE:///etc/passwd"));
+        assert!(is_blocked_preview_scheme("javascript:alert(1)"));
+        assert!(is_blocked_preview_scheme("  javascript:alert(1)"));
+        assert!(is_blocked_preview_scheme("VBScript:msgbox(1)"));
+        assert!(is_blocked_preview_scheme(
+            "data:text/html,<script>x</script>"
+        ));
+        assert!(is_blocked_preview_scheme("ms-appx:///page.html"));
+        assert!(is_blocked_preview_scheme("ms-appxml:///page.html"));
+        assert!(!is_blocked_preview_scheme("https://example.com/page"));
+        assert!(!is_blocked_preview_scheme("http://example.com/page"));
+        assert!(!is_blocked_preview_scheme("mailto:someone@example.com"));
+        assert!(!is_blocked_preview_scheme("main.rs:2"));
+        assert!(!is_blocked_preview_scheme("docs/guide.md"));
+        assert!(!is_blocked_preview_scheme("#anchor"));
     }
 
     #[gpui::test]
