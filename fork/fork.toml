@@ -37,7 +37,7 @@ upstream = "zed-industries/zed"
 "crates/agent_ui/src/agent_ui.rs" = { owner = "ui", max_lines = 13, reason = "Product-name strings renamed to Kizra; register the fork-owned VS Code session import action beside cross-channel import." }
 "crates/agent_ui/src/conversation_view.rs" = { owner = "ui", max_lines = 3, reason = "Product-facing Kizra strings." }
 "crates/agent_ui/src/conversation_view/thread_view.rs" = { owner = "ui", max_lines = 606, reason = "Product-name strings renamed to Kizra; permissions preset button in composer toolbar (button lives in kizra_fork); pin current chat prompt (sticky scroll) behind fork toggle; no-op link-click handling for @workspace/@terminal mentions; per-request checkpoint Restore button (two-click confirm) and restore handler behind the fork toggle." }
-"crates/agent_ui/src/thread_import.rs" = { owner = "ui", max_lines = 168, reason = "Product-name strings renamed to Kizra; import VS Code Copilot chat sessions as archived thread stubs behind the fork toggle (scan in background, dedupe by session id, save_all)." }
+"crates/agent_ui/src/thread_import.rs" = { owner = "ui", max_lines = 169, reason = "Product-name strings renamed to Kizra; import VS Code Copilot chat sessions as archived thread stubs behind the fork toggle (scan in background, dedupe by session id, save_all)." }
 "crates/agent_ui/src/thread_metadata_store.rs" = { owner = "ui", max_lines = 2, reason = "Product-name strings renamed to Kizra." }
 "crates/agent_ui/src/thread_worktree_archive.rs" = { owner = "ui", max_lines = 4, reason = "Product-name strings renamed to Kizra." }
 "crates/onboarding/src/basics_page.rs" = { owner = "ui", max_lines = 5, reason = "Product-name strings renamed to Kizra." }
@@ -63,7 +63,7 @@ upstream = "zed-industries/zed"
 "crates/project/src/git_store.rs" = { owner = "checkpoints", max_lines = 23, reason = "Repository::checkpoint_created_files entity job (local backend only; remote fails closed) for per-request checkpoint restore." }
 "crates/acp_thread/src/mention.rs" = { owner = "chat-participants", max_lines = 43, reason = "@workspace and @terminal MentionUri variants: parse, display name, icon and URI formatting for the @workspace/@terminal chat mentions." }
 "crates/agent_ui/src/completion_provider.rs" = { owner = "chat-participants", max_lines = 93, reason = "Workspace/Terminal prompt context types and gated @workspace/@terminal completions behind the fork toggle." }
-"crates/agent_ui/src/mention_set.rs" = { owner = "chat-participants", max_lines = 221, reason = "@workspace file-listing and @terminal content expansion for chat mentions, gated behind the fork toggle." }
+"crates/agent_ui/src/mention_set.rs" = { owner = "chat-participants", max_lines = 224, reason = "@workspace file-listing and @terminal content expansion for chat mentions, gated behind the fork toggle." }
 "crates/agent_ui/src/message_editor.rs" = { owner = "chat-participants", max_lines = 6, reason = "Advertise Workspace/Terminal context modes for @workspace/@terminal parsing; pass the workspace into paste-mention confirmation." }
 "crates/agent_ui/src/ui/mention_crease.rs" = { owner = "chat-participants", max_lines = 2, reason = "No-op click handling for @workspace/@terminal mention creases." }
 "crates/agent_ui/src/profile_selector.rs" = { owner = "custom-agents", max_lines = 10, reason = "Resolve file-agent profiles for display name and restricted-mode tool warnings in the profile selector." }

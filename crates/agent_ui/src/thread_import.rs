@@ -24,7 +24,7 @@ use ui::{
     ModalHeader, Section, Tooltip, prelude::*,
 };
 use util::ResultExt;
-use workspace::{ModalView, MultiWorkspace, Workspace};
+use workspace::{ModalView, MultiWorkspace, PathList, Workspace};
 
 use crate::{
     Agent, AgentPanel,
@@ -1064,7 +1064,7 @@ fn vscode_stubs_to_thread_metadata(
             updated_at,
             created_at,
             interacted_at: None,
-            worktree_paths: WorktreePaths::from_folder_paths(&stub.folder_paths),
+            worktree_paths: WorktreePaths::from_folder_paths(&PathList::new(&stub.folder_paths)),
             remote_connection: None,
             archived: true,
         });
