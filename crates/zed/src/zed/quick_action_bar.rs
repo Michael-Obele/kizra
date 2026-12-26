@@ -11,9 +11,9 @@ use editor::actions::{
 use editor::code_context_menus::{CodeContextMenu, ContextMenuOrigin};
 use editor::{Editor, EditorSettings};
 use gpui::{
-    Action, Anchor, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, ParentElement, Render, Styled, Subscription, WeakEntity, Window, anchored,
-    deferred,
+    Action, Anchor, App, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement, ParentElement, Render, Styled, Subscription, Task, WeakEntity,
+    Window, anchored, deferred,
 };
 use project::{
     DisableAiSettings,
@@ -37,6 +37,8 @@ const MAX_CODE_ACTION_MENU_LINES: u32 = 16;
 pub struct QuickActionBar {
     _inlay_hints_enabled_subscription: Option<Subscription>,
     _ai_settings_subscription: Subscription,
+    _in_tab_poll_task: Task<()>,
+    in_tab_enabled: bool,
     active_item: Option<Box<dyn ItemHandle>>,
     buffer_search_bar: Entity<BufferSearchBar>,
     show: bool,
@@ -68,6 +70,8 @@ impl QuickActionBar {
         let mut this = Self {
             _inlay_hints_enabled_subscription: None,
             _ai_settings_subscription: ai_settings_subscription,
+            _in_tab_poll_task: Task::ready(()),
+            in_tab_enabled: kizra_fork::markdown_preview::in_tab_enabled(cx),
             active_item: None,
             buffer_search_bar,
             show: true,
@@ -78,7 +82,35 @@ impl QuickActionBar {
         this.apply_settings(cx);
         cx.observe_global::<SettingsStore>(|this, cx| this.apply_settings(cx))
             .detach();
+        // The Toolbar caches this bar's location while it is Hidden, so a
+        // mode toggle that makes the source button appear would never reach
+        // Render; poll the fork toggle so the cached location is refreshed.
+        this._in_tab_poll_task = cx.spawn(async move |this, cx| {
+            const IN_TAB_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+            loop {
+                cx.background_executor().timer(IN_TAB_POLL_INTERVAL).await;
+                if this
+                    .update(cx, |this, cx| {
+                        if this.sync_in_tab_enabled(cx) {
+                            cx.emit(ToolbarItemEvent::ChangeLocation(
+                                this.get_toolbar_item_location(cx),
+                            ));
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         this
+    }
+
+    fn sync_in_tab_enabled(&mut self, cx: &App) -> bool {
+        let current_in_tab_enabled = kizra_fork::markdown_preview::in_tab_enabled(cx);
+        let changed = current_in_tab_enabled != self.in_tab_enabled;
+        self.in_tab_enabled = current_in_tab_enabled;
+        changed
     }
 
     fn active_editor(&self) -> Option<Entity<Editor>> {
@@ -92,13 +124,15 @@ impl QuickActionBar {
         if new_show != self.show {
             self.show = new_show;
             cx.emit(ToolbarItemEvent::ChangeLocation(
-                self.get_toolbar_item_location(),
+                self.get_toolbar_item_location(cx),
             ));
         }
     }
 
-    fn get_toolbar_item_location(&self) -> ToolbarItemLocation {
-        if self.show && self.active_editor().is_some() {
+    fn get_toolbar_item_location(&self, cx: &App) -> ToolbarItemLocation {
+        if self.show
+            && (self.active_editor().is_some() || self.is_markdown_preview_with_source_toggle(cx))
+        {
             ToolbarItemLocation::PrimaryRight
         } else {
             ToolbarItemLocation::Hidden
@@ -108,7 +142,22 @@ impl QuickActionBar {
 
 impl Render for QuickActionBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.sync_in_tab_enabled(cx) {
+            cx.defer_in(window, |this, _window, cx| {
+                cx.emit(ToolbarItemEvent::ChangeLocation(
+                    this.get_toolbar_item_location(cx),
+                ));
+            });
+        }
         let Some(editor) = self.active_editor() else {
+            // An in-tab markdown preview has no editor item, but its pane
+            // toolbar still shows the reopen-as-source toggle.
+            if self.is_markdown_preview_with_source_toggle(cx) {
+                return h_flex()
+                    .id("quick action bar")
+                    .gap(DynamicSpacing::Base01.rems(cx))
+                    .children(self.render_preview_button(cx));
+            }
             return div().id("empty quick action bar");
         };
 
@@ -783,6 +832,7 @@ impl ToolbarItemView for QuickActionBar {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> ToolbarItemLocation {
+        self.in_tab_enabled = kizra_fork::markdown_preview::in_tab_enabled(cx);
         self.active_item = active_pane_item.map(ItemHandle::boxed_clone);
         if let Some(active_item) = active_pane_item {
             self._inlay_hints_enabled_subscription.take();
@@ -824,6 +874,6 @@ impl ToolbarItemView for QuickActionBar {
                     }));
             }
         }
-        self.get_toolbar_item_location()
+        self.get_toolbar_item_location(cx)
     }
 }

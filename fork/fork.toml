@@ -91,6 +91,8 @@ upstream = "zed-industries/zed"
 "crates/language/src/buffer_tests.rs" = { owner = "md", max_lines = 30, reason = "Markdown outline test covering setext headings." }
 "crates/markdown/src/parser.rs" = { owner = "md", max_lines = 245, reason = "SoftBreak-to-HardBreak breaks mapping (pulldown 0.13 has no hardbreak option), linkify guard, opt-in front-matter stripping, and ENABLE_MATH with InlineMath/DisplayMath events." }
 "crates/settings/src/vscode_import.rs" = { owner = "ui", max_lines = 89, reason = "Import VS Code markdown.preview.* settings into MarkdownPreviewSettingsContent." }
+"crates/zed/src/zed/quick_action_bar/preview.rs" = { owner = "ui", max_lines = 33, reason = "Reopen-as-source (FileCode) pane-toolbar button in an in-tab markdown preview pane, dispatching CloseAndReturnToEditor on the preview focus handle; editor-pane Eye preview button unchanged." }
+"crates/zed/src/zed/quick_action_bar.rs" = { owner = "ui", max_lines = 57, reason = "Show the quick action bar in an in-tab markdown preview pane (toolbar location and render gate) so the reopen-as-source toggle is reachable; track the fork in-tab toggle and emit ToolbarItemEvent::ChangeLocation (render-time check plus a 500ms poll, since the Toolbar caches location while Hidden) so flipping the mode with a preview active refreshes the bar; editor-pane behavior unchanged." }
 "crates/zed/src/main.rs" = { owner = "ui", max_lines = 5, reason = "Product-facing Kizra strings." }
 "crates/zed/src/zed.rs" = { owner = "ui", max_lines = 16, reason = "Product-facing Kizra strings; About close button from kizra_fork::about_close_button." }
 "crates/zed/src/zed/app_menus.rs" = { owner = "ui", max_lines = 4, reason = "Product-facing Kizra strings." }

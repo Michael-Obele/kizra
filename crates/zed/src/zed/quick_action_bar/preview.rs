@@ -1,5 +1,5 @@
 use editor::{Editor, MultiBuffer};
-use gpui::{AnyElement, Entity, Modifiers};
+use gpui::{AnyElement, App, Entity, Focusable, Modifiers};
 use markdown_preview::markdown_preview_view::MarkdownPreviewView;
 use svg_preview::svg_preview_view::SvgPreviewView;
 use tabular_data_preview::TabularDataPreviewPane;
@@ -14,11 +14,43 @@ enum PreviewTarget {
 }
 
 impl QuickActionBar {
+    pub(crate) fn is_markdown_preview_with_source_toggle(&self, cx: &App) -> bool {
+        kizra_fork::markdown_preview::in_tab_enabled(cx)
+            && self
+                .active_item
+                .as_ref()
+                .is_some_and(|item| item.act_as::<MarkdownPreviewView>(cx).is_some())
+    }
+
     pub fn render_preview_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         // Resolve against this toolbar's own pane item rather than the
         // workspace's focused item, so each pane's button reflects and
         // targets the content of the pane it belongs to.
         let active_item = self.active_item.as_ref()?;
+
+        // In-tab preview replaced the editor tab, so the preview pane's
+        // toolbar offers the way back to source instead of a second
+        // preview opener (the editor pane keeps the Eye button below).
+        if let Some(preview) = active_item.act_as::<MarkdownPreviewView>(cx)
+            && kizra_fork::markdown_preview::in_tab_enabled(cx)
+        {
+            let button = IconButton::new("toggle-markdown-source", IconName::FileCode)
+                .icon_size(IconSize::Small)
+                .style(ButtonStyle::Subtle)
+                .tooltip(Tooltip::text("Reopen as source file"))
+                .on_click({
+                    let preview = preview.clone();
+                    move |_, window, cx| {
+                        preview.read(cx).focus_handle(cx).dispatch_action(
+                            &markdown_preview::CloseAndReturnToEditor,
+                            window,
+                            cx,
+                        );
+                    }
+                });
+            return Some(button.into_any_element());
+        }
+
         let editor = active_item.act_as::<Editor>(cx);
 
         let preview_target = if let Some(editor) = &editor
