@@ -58,7 +58,7 @@ upstream = "zed-industries/zed"
 "crates/onboarding/src/onboarding.rs" = { owner = "ui", max_lines = 1, reason = "Product-facing Kizra strings." }
 "crates/title_bar/src/title_bar.rs" = { owner = "ui", max_lines = 3, reason = "Product-facing Kizra strings." }
 "crates/util/src/util.rs" = { owner = "ui", max_lines = 3, reason = "Product-facing Kizra strings." }
-"crates/markdown_preview/src/markdown_preview_view.rs" = { owner = "ui", max_lines = 1, reason = "Apply the fork-owned VS Code-parity markdown preview style behind one call." }
+"crates/markdown_preview/src/markdown_preview_view.rs" = { owner = "ui", max_lines = 73, reason = "Apply the fork-owned VS Code-parity markdown preview style behind one call; in-tab preview replacement for clean editors." }
 "crates/zed/src/main.rs" = { owner = "ui", max_lines = 5, reason = "Product-facing Kizra strings." }
 "crates/zed/src/zed.rs" = { owner = "ui", max_lines = 16, reason = "Product-facing Kizra strings; About close button from kizra_fork::about_close_button." }
 "crates/zed/src/zed/app_menus.rs" = { owner = "ui", max_lines = 4, reason = "Product-facing Kizra strings." }

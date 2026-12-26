@@ -13,24 +13,42 @@ gpui::actions!(
         DisableKizraMarkdownPreviewStyle,
         /// Turn on the fork-owned VS Code-parity markdown preview style.
         EnableKizraMarkdownPreviewStyle,
+        /// Turn off replacing the editor tab with the markdown preview.
+        DisableKizraMarkdownInTabPreview,
+        /// Turn on replacing the editor tab with the markdown preview.
+        EnableKizraMarkdownInTabPreview,
     ]
 );
 
 const PARITY_ENABLED_KEY: &str = "markdown_preview_parity_enabled";
+const IN_TAB_ENABLED_KEY: &str = "markdown_in_tab_preview_enabled";
 
 struct MarkdownPreviewParityEnabled(bool);
 
 impl Global for MarkdownPreviewParityEnabled {}
 
+struct MarkdownInTabPreviewEnabled(bool);
+
+impl Global for MarkdownInTabPreviewEnabled {}
+
 pub fn init(cx: &mut App) {
     cx.set_global(MarkdownPreviewParityEnabled(config::load_bool(
         PARITY_ENABLED_KEY,
+    )));
+    cx.set_global(MarkdownInTabPreviewEnabled(config::load_bool(
+        IN_TAB_ENABLED_KEY,
     )));
     cx.on_action(|_: &EnableKizraMarkdownPreviewStyle, cx| {
         set_enabled(true, cx);
     });
     cx.on_action(|_: &DisableKizraMarkdownPreviewStyle, cx| {
         set_enabled(false, cx);
+    });
+    cx.on_action(|_: &EnableKizraMarkdownInTabPreview, cx| {
+        set_in_tab_enabled(true, cx);
+    });
+    cx.on_action(|_: &DisableKizraMarkdownInTabPreview, cx| {
+        set_in_tab_enabled(false, cx);
     });
 }
 
@@ -48,6 +66,22 @@ pub fn set_enabled(enabled: bool, cx: &mut App) -> bool {
 pub fn enabled(cx: &App) -> bool {
     cx.try_global::<MarkdownPreviewParityEnabled>()
         .is_none_or(|parity| parity.0)
+}
+
+pub fn set_in_tab_enabled(enabled: bool, cx: &mut App) -> bool {
+    if !config::save_bool(IN_TAB_ENABLED_KEY, enabled) {
+        log::warn!("kizra-fork: failed to persist {}", IN_TAB_ENABLED_KEY);
+        config::notify_save_error(cx);
+        return false;
+    }
+    cx.global_mut::<MarkdownInTabPreviewEnabled>().0 = enabled;
+    cx.refresh_windows();
+    true
+}
+
+pub fn in_tab_enabled(cx: &App) -> bool {
+    cx.try_global::<MarkdownInTabPreviewEnabled>()
+        .is_none_or(|in_tab| in_tab.0)
 }
 
 pub fn apply_style(mut style: MarkdownStyle, cx: &App) -> MarkdownStyle {
@@ -110,6 +144,13 @@ mod tests {
     use super::*;
     use gpui::{FontWeight, TextStyleRefinement};
     use markdown::HeadingLevelStyles;
+
+    #[test]
+    fn test_markdown_preview_toggle_keys_are_distinct() {
+        assert_eq!(PARITY_ENABLED_KEY, "markdown_preview_parity_enabled");
+        assert_eq!(IN_TAB_ENABLED_KEY, "markdown_in_tab_preview_enabled");
+        assert_ne!(PARITY_ENABLED_KEY, IN_TAB_ENABLED_KEY);
+    }
 
     #[test]
     fn test_vscode_preview_defaults_and_preserved_weights() {

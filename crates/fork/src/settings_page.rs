@@ -25,7 +25,7 @@ struct Feature {
     set_enabled: fn(bool, &mut App) -> bool,
 }
 
-const FEATURES: [Feature; 4] = [
+const FEATURES: [Feature; 5] = [
     Feature {
         id: "permissions_presets_enabled",
         title: "Permission Presets",
@@ -39,6 +39,13 @@ const FEATURES: [Feature; 4] = [
         description: "Uses VS Code 1.151.1 typography and preview spacing.",
         is_enabled: markdown_preview::enabled,
         set_enabled: markdown_preview::set_enabled,
+    },
+    Feature {
+        id: "markdown_in_tab_preview_enabled",
+        title: "Markdown In-Tab Preview",
+        description: "Open Preview replaces the editor tab instead of opening a new tab; Show Source returns.",
+        is_enabled: markdown_preview::in_tab_enabled,
+        set_enabled: markdown_preview::set_in_tab_enabled,
     },
     Feature {
         id: "vscode_extensions_enabled",
@@ -91,6 +98,7 @@ mod tests {
         assert_eq!(
             ids,
             [
+                "markdown_in_tab_preview_enabled",
                 "markdown_preview_parity_enabled",
                 "new_thread_split_button_enabled",
                 "permissions_presets_enabled",
@@ -139,6 +147,7 @@ mod tests {
     fn test_feature_lookup_uses_ids_not_titles() {
         assert!(feature("permissions_presets_enabled").is_some());
         assert!(feature("markdown_preview_parity_enabled").is_some());
+        assert!(feature("markdown_in_tab_preview_enabled").is_some());
         assert!(feature("vscode_extensions_enabled").is_some());
         assert!(feature("new_thread_split_button_enabled").is_some());
         assert!(feature("Permission Presets").is_none());

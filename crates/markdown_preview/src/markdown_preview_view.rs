@@ -247,7 +247,40 @@ impl MarkdownPreviewView {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
-        Self::activate_or_add_preview(workspace, editor, pane, true, true, window, cx);
+        let editor_item_id = editor.entity_id();
+        let editor_index = pane.read(cx).index_for_item(&editor);
+        let target_buffer = editor.read(cx).buffer().read(cx).as_singleton();
+        let active_item_is_previewing_editor = target_buffer.as_ref().is_some_and(|buffer| {
+            pane.read(cx)
+                .active_item()
+                .and_then(|item| item.downcast::<MarkdownPreviewView>())
+                .is_some_and(|preview| preview.read(cx).is_previewing(buffer, cx))
+        });
+        let replaces_temporary = pane.read(cx).is_active_preview_item(editor_item_id);
+        // A dirty editor must stay open: removing it would need a save prompt.
+        let replaces_editor = editor_index.is_some()
+            && !editor_index.is_some_and(|index| index < pane.read(cx).pinned_count())
+            && !active_item_is_previewing_editor
+            && kizra_fork::markdown_preview::in_tab_enabled(cx)
+            && !editor.read(cx).is_dirty(cx);
+        let preview = Self::activate_or_add_preview(
+            workspace,
+            editor.clone(),
+            pane.clone(),
+            true,
+            true,
+            window,
+            cx,
+        );
+        if replaces_editor && !editor.read(cx).is_dirty(cx) {
+            pane.update(cx, |pane, cx| {
+                if replaces_temporary {
+                    pane.replace_preview_item_id(preview.entity_id(), window, cx);
+                } else {
+                    pane.remove_item(editor_item_id, false, false, window, cx);
+                }
+            });
+        }
     }
 
     pub fn open_preview_to_the_side_of_pane(
@@ -2332,6 +2365,7 @@ mod persistence {
 #[cfg(test)]
 mod tests {
     use crate::CloseAndReturnToEditor;
+    use crate::OpenPreview;
     use crate::markdown_preview_view::ImageSource;
     use crate::markdown_preview_view::Resource;
     use crate::markdown_preview_view::resolve_preview_image;
@@ -4612,6 +4646,43 @@ mod tests {
             preview_source_path(cx, &preview).as_ref(),
             rel_path("targeted.md")
         );
+    }
+
+    #[gpui::test]
+    async fn open_preview_replaces_clean_editor_in_tab(cx: &mut TestAppContext) {
+        let (multi_workspace, editor) = open_markdown_file(cx, "note.md", "# Note\n").await;
+        let item_count_before = multi_workspace
+            .update(cx, |multi_workspace, _, cx| {
+                multi_workspace
+                    .workspace()
+                    .read(cx)
+                    .active_pane()
+                    .read(cx)
+                    .items()
+                    .count()
+            })
+            .unwrap();
+
+        multi_workspace
+            .update(cx, |_, window, cx| {
+                window.dispatch_action(Box::new(OpenPreview), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        multi_workspace
+            .update(cx, |multi_workspace, _, cx| {
+                let workspace = multi_workspace.workspace().read(cx);
+                let pane = workspace.active_pane().read(cx);
+                assert_eq!(pane.items().count(), item_count_before);
+                assert!(pane.index_for_item(&editor).is_none());
+                assert!(
+                    pane.active_item()
+                        .and_then(|item| item.downcast::<MarkdownPreviewView>())
+                        .is_some()
+                );
+            })
+            .unwrap();
     }
 
     #[gpui::test]

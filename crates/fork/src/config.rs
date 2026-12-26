@@ -8,9 +8,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const FORK_CONFIG_FILE: &str = "kizra-fork.json";
 const MAX_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
 const FORK_CONFIG_BACKUP_FILE: &str = "kizra-fork.json.corrupt";
-const KNOWN_TOGGLE_KEYS: [&str; 4] = [
+const KNOWN_TOGGLE_KEYS: [&str; 5] = [
     "permissions_presets_enabled",
     "markdown_preview_parity_enabled",
+    "markdown_in_tab_preview_enabled",
     "vscode_extensions_enabled",
     "new_thread_split_button_enabled",
 ];
@@ -352,6 +353,7 @@ mod tests {
 
     #[test]
     fn test_wrong_typed_known_toggle_disables_every_toggle() {
+        assert!(KNOWN_TOGGLE_KEYS.contains(&"markdown_in_tab_preview_enabled"));
         let contents = r#"{"permissions_presets_enabled": "false"}"#;
         for key in KNOWN_TOGGLE_KEYS {
             assert!(!parse_bool(contents, key), "{key} should fail closed");
