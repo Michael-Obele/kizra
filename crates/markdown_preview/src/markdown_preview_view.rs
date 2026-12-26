@@ -17,8 +17,8 @@ use editor::{
 use gpui::{
     Action, AnyElement, App, ClipboardItem, Context, Entity, EntityId, EventEmitter, FocusHandle,
     Focusable, Global, ImageSource, InteractiveElement, IntoElement, IsZero, Pixels, Render,
-    Resource, RetainAllImageCache, ScrollHandle, SharedString, SharedUri, Subscription, Task,
-    WeakEntity, Window, point, px,
+    Resource, RetainAllImageCache, ScrollEvent, ScrollHandle, SharedString, SharedUri,
+    Subscription, Task, WeakEntity, Window, point, px,
 };
 use language::{Buffer, LanguageRegistry};
 use markdown::{
@@ -27,7 +27,7 @@ use markdown::{
 };
 use project::search::SearchQuery;
 use project::{Project, ProjectPath, image_store};
-use settings::{SeedQuerySetting, Settings, update_settings_file};
+use settings::{FrontMatterMode, SeedQuerySetting, Settings, update_settings_file};
 use theme::{SystemAppearance, Theme, ThemeRegistry};
 use theme_settings::ThemeSettings;
 use ui::utils::WithRemSize;
@@ -76,6 +76,11 @@ pub struct MarkdownPreviewView {
     markdown: Entity<Markdown>,
     _markdown_subscription: Subscription,
     active_source_index: Option<usize>,
+    /// Set when the current editor selection change was originated by a
+    /// preview scroll, so the resulting `SelectionsChanged` does not reveal
+    /// (autoscroll) the preview back. Cleared when that event is consumed, or
+    /// at the start of the next `sync_preview_to_source_index` call.
+    preview_originated_selection: bool,
     scroll_handle: ScrollHandle,
     image_cache: Entity<RetainAllImageCache>,
     base_directory: Option<PathBuf>,
@@ -86,6 +91,18 @@ pub struct MarkdownPreviewView {
     /// background parse is in flight. Tracked so matches can be invalidated once it lands.
     markdown_parse_pending: bool,
     nav_history: Option<ItemNavHistory>,
+}
+
+/// Whether a preview scroll should move the editor selection to
+/// `first_visible_source_index`.
+fn should_move_editor_selection(
+    scroll_editor_with_preview: bool,
+    first_visible_source_index: Option<usize>,
+    active_source_index: Option<usize>,
+) -> bool {
+    scroll_editor_with_preview
+        && first_visible_source_index.is_some()
+        && first_visible_source_index != active_source_index
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -420,6 +437,7 @@ impl MarkdownPreviewView {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<Self> {
+        let preview_settings = MarkdownPreviewSettings::get_global(cx);
         cx.new(|cx| {
             let markdown = cx.new(|cx| {
                 Markdown::new_with_options(
@@ -430,7 +448,13 @@ impl MarkdownPreviewView {
                         parse_html: true,
                         render_mermaid_diagrams: true,
                         parse_heading_slugs: true,
-                        render_metadata_blocks: true,
+                        render_metadata_blocks: preview_settings.front_matter
+                            != FrontMatterMode::Hide,
+                        front_matter_code_block: preview_settings.front_matter
+                            == FrontMatterMode::CodeBlock,
+                        strip_frontmatter: preview_settings.front_matter == FrontMatterMode::Hide,
+                        breaks: preview_settings.breaks,
+                        linkify: preview_settings.linkify,
                         ..Default::default()
                     },
                     cx,
@@ -454,6 +478,7 @@ impl MarkdownPreviewView {
                 ),
                 markdown,
                 active_source_index: None,
+                preview_originated_selection: false,
                 scroll_handle: ScrollHandle::new(),
                 image_cache: RetainAllImageCache::new(cx),
                 base_directory: None,
@@ -609,6 +634,10 @@ impl MarkdownPreviewView {
                         cx.emit(MarkdownPreviewEvent::SourceFileHandleChanged);
                     }
                     EditorEvent::SelectionsChanged { .. } => {
+                        // Consume the preview-originated mark unconditionally
+                        // so it can never leak into a later genuine event.
+                        let preview_originated =
+                            std::mem::replace(&mut this.preview_originated_selection, false);
                         let (selection_start, editor_is_focused) =
                             editor.update(cx, |editor, cx| {
                                 let index = Self::selected_source_index(editor, cx);
@@ -616,8 +645,17 @@ impl MarkdownPreviewView {
                                 (index, focused)
                             });
                         if let Some(selection_start) = selection_start {
-                            let reveal = editor_is_focused || this.focus_handle.is_focused(window);
-                            this.sync_preview_to_source_index(selection_start, reveal, cx);
+                            if preview_originated {
+                                // The selection change came from scrolling the
+                                // preview; update tracking without revealing,
+                                // which would autoscroll the preview back.
+                                this.active_source_index = Some(selection_start);
+                                this.sync_active_root_block(cx);
+                            } else {
+                                let reveal =
+                                    editor_is_focused || this.focus_handle.is_focused(window);
+                                this.sync_preview_to_source_index(selection_start, reveal, cx);
+                            }
                             cx.notify();
                         }
                     }
@@ -779,19 +817,103 @@ impl MarkdownPreviewView {
         reveal: bool,
         cx: &mut Context<Self>,
     ) {
+        // A preview-originated selection that never produced a
+        // `SelectionsChanged` event must not suppress a later reveal.
+        self.preview_originated_selection = false;
         self.active_source_index = Some(source_index);
         self.sync_active_root_block(cx);
-        self.markdown.update(cx, |markdown, cx| {
-            if reveal {
+        if reveal && MarkdownPreviewSettings::get_global(cx).scroll_preview_with_editor {
+            self.markdown.update(cx, |markdown, cx| {
                 markdown.request_autoscroll_to_source_index(source_index, cx);
-            }
-        });
+            });
+        }
     }
 
     fn sync_active_root_block(&mut self, cx: &mut Context<Self>) {
+        let active_source_index = if MarkdownPreviewSettings::get_global(cx).mark_editors_selection
+        {
+            self.active_source_index
+        } else {
+            None
+        };
         self.markdown.update(cx, |markdown, cx| {
-            markdown.set_active_root_for_source_index(self.active_source_index, cx);
+            markdown.set_active_root_for_source_index(active_source_index, cx);
         });
+    }
+
+    /// Moves the editor selection to `source_index` for a preview scroll,
+    /// marking the change as preview-originated so the resulting
+    /// `SelectionsChanged` does not autoscroll the preview back.
+    fn move_editor_selection_for_preview_scroll(
+        &mut self,
+        source_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self
+            .active_editor
+            .as_ref()
+            .map(|state| state.editor.clone())
+        else {
+            return;
+        };
+        self.preview_originated_selection = true;
+        Self::change_selection_to_source_index(&editor, source_index, false, window, cx);
+    }
+
+    fn move_editor_selection_if_needed(
+        &mut self,
+        source_index: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let scroll_editor_with_preview =
+            MarkdownPreviewSettings::get_global(cx).scroll_editor_with_preview;
+        if should_move_editor_selection(
+            scroll_editor_with_preview,
+            source_index,
+            self.active_source_index,
+        ) && let Some(source_index) = source_index
+        {
+            self.move_editor_selection_for_preview_scroll(source_index, window, cx);
+        }
+    }
+
+    /// Moves the editor selection to the first source index visible in the
+    /// preview after a user-driven scroll. The retained layout was prepainted
+    /// at an earlier offset; `Markdown::source_index_at_scroll_top` adjusts
+    /// for the offset change since that prepaint.
+    ///
+    /// For wheel events this runs after GPUI's own scroll handler has already
+    /// applied the delta to the shared scroll offset (bubble dispatch is in
+    /// reverse registration order, and the scroll container registers its
+    /// internal handler after this view's), so reading `offset()` here
+    /// reflects the new position. Keyboard scroll actions update the offset
+    /// synchronously via `set_offset` before calling this.
+    fn sync_editor_to_first_visible_source_index(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let bounds = self.scroll_handle.bounds();
+        let viewport_top = point(bounds.origin.x + px(1.), bounds.origin.y + px(1.));
+        let first_visible_source_index = self
+            .markdown
+            .read(cx)
+            .source_index_at_scroll_top(viewport_top, self.scroll_handle.offset().y);
+        self.move_editor_selection_if_needed(first_visible_source_index, window, cx);
+    }
+
+    fn handle_preview_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.delta.pixel_delta(px(1.)).y.is_zero() {
+            return;
+        }
+        self.sync_editor_to_first_visible_source_index(window, cx);
     }
 
     fn navigate_to_link_target(
@@ -940,20 +1062,30 @@ impl MarkdownPreviewView {
             .set_offset(point(offset.x, offset.y - distance));
     }
 
-    fn scroll_page_up(&mut self, _: &ScrollPageUp, _window: &mut Window, cx: &mut Context<Self>) {
+    fn scroll_by_amount_and_sync(
+        &mut self,
+        distance: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.scroll_by_amount(distance);
+        self.sync_editor_to_first_visible_source_index(window, cx);
+    }
+
+    fn scroll_page_up(&mut self, _: &ScrollPageUp, window: &mut Window, cx: &mut Context<Self>) {
         let viewport_height = self.scroll_handle.bounds().size.height;
         if viewport_height.is_zero() {
             return;
         }
 
-        self.scroll_by_amount(-viewport_height);
+        self.scroll_by_amount_and_sync(-viewport_height, window, cx);
         cx.notify();
     }
 
     fn scroll_page_down(
         &mut self,
         _: &ScrollPageDown,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let viewport_height = self.scroll_handle.bounds().size.height;
@@ -961,7 +1093,7 @@ impl MarkdownPreviewView {
             return;
         }
 
-        self.scroll_by_amount(viewport_height);
+        self.scroll_by_amount_and_sync(viewport_height, window, cx);
         cx.notify();
     }
 
@@ -974,11 +1106,11 @@ impl MarkdownPreviewView {
             // Scroll no more than the rough equivalent of a large headline
             let max_height = window.rem_size() * 2;
             let scroll_height = min(item_height, max_height);
-            self.scroll_by_amount(-scroll_height);
+            self.scroll_by_amount_and_sync(-scroll_height, window, cx);
         } else {
             let scroll_height = self.line_scroll_amount(cx);
             if !scroll_height.is_zero() {
-                self.scroll_by_amount(-scroll_height);
+                self.scroll_by_amount_and_sync(-scroll_height, window, cx);
             }
         }
         cx.notify();
@@ -993,11 +1125,11 @@ impl MarkdownPreviewView {
             // Scroll no more than the rough equivalent of a large headline
             let max_height = window.rem_size() * 2;
             let scroll_height = min(item_height, max_height);
-            self.scroll_by_amount(scroll_height);
+            self.scroll_by_amount_and_sync(scroll_height, window, cx);
         } else {
             let scroll_height = self.line_scroll_amount(cx);
             if !scroll_height.is_zero() {
-                self.scroll_by_amount(scroll_height);
+                self.scroll_by_amount_and_sync(scroll_height, window, cx);
             }
         }
         cx.notify();
@@ -1006,14 +1138,14 @@ impl MarkdownPreviewView {
     fn scroll_up_by_item(
         &mut self,
         _: &ScrollUpByItem,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(bounds) = self
             .scroll_handle
             .bounds_for_item(self.scroll_handle.top_item())
         {
-            self.scroll_by_amount(-bounds.size.height);
+            self.scroll_by_amount_and_sync(-bounds.size.height, window, cx);
         }
         cx.notify();
     }
@@ -1021,30 +1153,58 @@ impl MarkdownPreviewView {
     fn scroll_down_by_item(
         &mut self,
         _: &ScrollDownByItem,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(bounds) = self
             .scroll_handle
             .bounds_for_item(self.scroll_handle.top_item())
         {
-            self.scroll_by_amount(bounds.size.height);
+            self.scroll_by_amount_and_sync(bounds.size.height, window, cx);
         }
         cx.notify();
     }
 
-    fn scroll_to_top(&mut self, _: &ScrollToTop, _window: &mut Window, cx: &mut Context<Self>) {
+    fn scroll_to_top(&mut self, _: &ScrollToTop, window: &mut Window, cx: &mut Context<Self>) {
         self.scroll_handle.scroll_to_item(0);
+        // `scroll_to_item` applies on the next frame, so the offset cannot be
+        // read back synchronously; sync to the first block directly.
+        let first_source_index = self
+            .markdown
+            .read(cx)
+            .parsed_markdown_snapshot()
+            .root_block_starts
+            .first()
+            .copied()
+            .unwrap_or(0);
+        self.move_editor_selection_if_needed(Some(first_source_index), window, cx);
         cx.notify();
     }
 
     fn scroll_to_bottom(
         &mut self,
         _: &ScrollToBottom,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.scroll_handle.scroll_to_bottom();
+        // `scroll_to_bottom` applies during the next frame's prepaint, but
+        // GPUI runs pending next-frame callbacks before that frame draws, so
+        // a single `on_next_frame` would still read the pre-scroll offset.
+        // Register a second `on_next_frame` inside the first so the sync runs
+        // after the frame that applied the scroll, via the offset-based
+        // first-visible helper (same as the wheel path).
+        let view_handle = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let view_handle = view_handle.clone();
+            window.on_next_frame(move |window, cx| {
+                view_handle
+                    .update(cx, |view, cx| {
+                        view.sync_editor_to_first_visible_source_index(window, cx);
+                    })
+                    .log_err();
+            });
+        });
         cx.notify();
     }
 
@@ -1201,8 +1361,25 @@ impl MarkdownPreviewView {
         if let Some(active_editor) = active_editor {
             let editor_for_checkbox = active_editor.clone();
             let view_handle = cx.entity().downgrade();
+            let view_handle_for_source_click = view_handle.clone();
             markdown_element = markdown_element
                 .on_source_click(move |source_index, click_count, window, cx| {
+                    if click_count == 2
+                        && MarkdownPreviewSettings::get_global(cx).double_click_to_switch_to_editor
+                    {
+                        // Source clicks are not fired for links, so a double
+                        // click here is on plain text.
+                        view_handle_for_source_click
+                            .update(cx, |view, cx| {
+                                view.close_and_return_to_editor(
+                                    &CloseAndReturnToEditor,
+                                    window,
+                                    cx,
+                                );
+                            })
+                            .log_err();
+                        return true;
+                    }
                     if click_count == 1 {
                         Self::change_selection_to_source_index(
                             &active_editor,
@@ -1346,6 +1523,7 @@ fn open_preview_url(
             .and_then(source_position_from_fragment);
 
         if !window.modifiers().alt
+            && MarkdownPreviewSettings::get_global(cx).open_markdown_links_in_preview
             && workspace
                 .read_with(cx, |workspace, cx| {
                     MarkdownPreviewView::is_markdown_path(
@@ -1954,6 +2132,7 @@ impl Render for MarkdownPreviewView {
                     cx.notify();
                 }
             }))
+            .on_scroll(cx.listener(MarkdownPreviewView::handle_preview_scroll))
             .on_action(cx.listener(MarkdownPreviewView::scroll_page_up))
             .on_action(cx.listener(MarkdownPreviewView::scroll_page_down))
             .on_action(cx.listener(MarkdownPreviewView::scroll_up))
@@ -2397,7 +2576,10 @@ mod tests {
         WorkspaceId, open_paths,
     };
 
-    use super::{MarkdownPreviewView, open_preview_url, reset_persisted_font_size};
+    use super::{
+        MarkdownPreviewView, open_preview_url, reset_persisted_font_size,
+        should_move_editor_selection,
+    };
 
     #[gpui::test]
     async fn preview_tab_tooltip_matches_source_file_path(cx: &mut TestAppContext) {
@@ -2517,6 +2699,24 @@ mod tests {
             preview.read_with(cx, |preview, cx| preview.suggested_filename(cx)),
             "README.md"
         );
+    }
+
+    #[test]
+    fn preview_scroll_sync_respects_setting() {
+        assert!(!should_move_editor_selection(false, Some(42), None));
+        assert!(should_move_editor_selection(true, Some(42), None));
+    }
+
+    #[test]
+    fn preview_scroll_sync_skips_current_index() {
+        assert!(!should_move_editor_selection(true, Some(42), Some(42)));
+        assert!(should_move_editor_selection(true, Some(7), Some(42)));
+    }
+
+    #[test]
+    fn preview_scroll_sync_ignores_missing_index() {
+        assert!(!should_move_editor_selection(true, None, None));
+        assert!(!should_move_editor_selection(true, None, Some(42)));
     }
 
     #[gpui::test]

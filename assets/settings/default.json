@@ -150,6 +150,22 @@
     // The maximum width, in pixels, of the rendered markdown content when
     // limit_content_width is enabled.
     "max_width": 800,
+    // Whether the preview scrolls when the editor selection moves.
+    "scroll_preview_with_editor": true,
+    // Whether the editor scrolls when the preview is scrolled.
+    "scroll_editor_with_preview": true,
+    // Whether to mark the editor's current block in the preview.
+    "mark_editors_selection": false,
+    // Whether double-clicking the preview (outside a link) switches back to the editor.
+    "double_click_to_switch_to_editor": false,
+    // Whether Markdown links open in the preview instead of the editor.
+    "open_markdown_links_in_preview": true,
+    // Whether single line breaks in the source render as line breaks.
+    "breaks": false,
+    // Whether bare URLs in the source are rendered as links.
+    "linkify": true,
+    // How YAML front matter is rendered: "table", "code_block", or "hide".
+    "front_matter": "table",
   },
   // Determines the modifier to be used to add multiple cursors with the mouse. The open hover link mouse gestures will adapt such that it do not conflict with the multicursor modifier.
   //

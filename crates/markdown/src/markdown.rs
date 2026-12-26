@@ -46,7 +46,7 @@ use language::{
 use parser::CodeBlockMetadata;
 use parser::{
     MarkdownEvent, MarkdownTag, MarkdownTagEnd, ParsedMetadataBlock, parse_links_only,
-    parse_markdown_with_options,
+    parse_markdown_with_extended_options,
 };
 use pulldown_cmark::{Alignment, BlockQuoteKind};
 use sum_tree::TreeMap;
@@ -531,9 +531,18 @@ pub struct Markdown {
     context_menu_selected_markdown: Option<SharedString>,
     search_highlights: Rc<[Range<usize>]>,
     active_search_highlight: Option<usize>,
+    /// The layout produced by the most recent prepaint, tagged with the
+    /// generation of the parse that produced `parsed_markdown` (see
+    /// `parsed_source_generation`) and the scroll offset it was prepainted
+    /// at. Cleared whenever the source changes so a stale layout can never
+    /// answer position queries for the new source.
+    last_rendered_text: Option<(u64, Pixels, RenderedText)>,
+    source_generation: u64,
+    parsed_source_generation: u64,
+    last_opened_link: Option<(SharedString, std::time::Instant)>,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct MarkdownOptions {
     pub parse_links_only: bool,
     pub parse_html: bool,
@@ -543,6 +552,34 @@ pub struct MarkdownOptions {
     /// Defers parsing until the first [`MarkdownElement`] layout or [`Markdown::ensure_parsed`].
     /// After parsing starts, source updates parse eagerly even when off-screen.
     pub defer_parsing: bool,
+    /// Renders single newlines as hard line breaks.
+    pub breaks: bool,
+    /// Turns bare URLs into links. Defaults to `true` so existing callers that
+    /// rely on `MarkdownOptions::default()` keep linkifying.
+    pub linkify: bool,
+    /// Renders front matter as a code block instead of a table.
+    pub front_matter_code_block: bool,
+    /// Skips YAML front matter entirely instead of parsing it as body content
+    /// when `render_metadata_blocks` is false. Off by default so existing
+    /// consumers keep their current rendering.
+    pub strip_frontmatter: bool,
+}
+
+impl Default for MarkdownOptions {
+    fn default() -> Self {
+        Self {
+            parse_links_only: false,
+            parse_html: false,
+            render_mermaid_diagrams: false,
+            parse_heading_slugs: false,
+            render_metadata_blocks: false,
+            defer_parsing: false,
+            breaks: false,
+            linkify: true,
+            front_matter_code_block: false,
+            strip_frontmatter: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -747,6 +784,10 @@ impl Markdown {
             context_menu_selected_markdown: None,
             search_highlights: Rc::default(),
             active_search_highlight: None,
+            last_rendered_text: None,
+            source_generation: 0,
+            parsed_source_generation: 0,
+            last_opened_link: None,
         };
         this.parse(cx);
         this
@@ -1010,6 +1051,46 @@ impl Markdown {
         self.options
     }
 
+    /// The source index at a window position, based on the most recently
+    /// prepainted layout. Positions in gaps between lines resolve to the
+    /// following line's end, matching the mouse hit-testing behavior.
+    pub fn source_index_for_window_position(&self, position: Point<Pixels>) -> Option<usize> {
+        let (generation, _, rendered_text) = self.last_rendered_text.as_ref()?;
+        if *generation != self.source_generation {
+            return None;
+        }
+        match rendered_text.source_index_for_position(position) {
+            Ok(source_index) | Err(source_index) => Some(source_index),
+        }
+    }
+
+    /// The source index at the top of a scroll viewport after the scroll
+    /// offset moved to `current_offset_y`. The retained layout was prepainted
+    /// at an earlier offset, so the viewport top is adjusted by the distance
+    /// the content has shifted since that prepaint.
+    pub fn source_index_at_scroll_top(
+        &self,
+        viewport_top: Point<Pixels>,
+        current_offset_y: Pixels,
+    ) -> Option<usize> {
+        let (generation, layout_offset_y, rendered_text) = self.last_rendered_text.as_ref()?;
+        if *generation != self.source_generation {
+            return None;
+        }
+        let position = point(
+            viewport_top.x,
+            viewport_top.y + (*layout_offset_y - current_offset_y),
+        );
+        match rendered_text.source_index_for_position(position) {
+            Ok(source_index) | Err(source_index) => Some(source_index),
+        }
+    }
+
+    fn bump_source_generation(&mut self) {
+        self.source_generation = self.source_generation.wrapping_add(1);
+        self.last_rendered_text = None;
+    }
+
     pub fn non_rendered_source_ranges(&self) -> Vec<Range<usize>> {
         if self.source != self.parsed_markdown.source {
             return Vec::new();
@@ -1035,11 +1116,13 @@ impl Markdown {
 
     pub fn append(&mut self, text: &str, cx: &mut Context<Self>) {
         self.source = SharedString::new(self.source.to_string() + text);
+        self.bump_source_generation();
         self.parse(cx);
     }
 
     pub fn replace(&mut self, source: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.source = source.into();
+        self.bump_source_generation();
         self.parse(cx);
     }
 
@@ -1095,6 +1178,7 @@ impl Markdown {
             self.pending_heading_scroll = None;
         }
         self.source = source;
+        self.bump_source_generation();
         self.selection = Selection::default();
         self.autoscroll_request = None;
         self.pending_autoscroll = None;
@@ -1274,6 +1358,7 @@ impl Markdown {
                 source: self.source.clone(),
                 ..Default::default()
             });
+            self.parsed_source_generation = self.source_generation;
             self.active_root_block = None;
             self.images_by_source_offset.clear();
             self.mermaid_state.clear(cx);
@@ -1296,6 +1381,10 @@ impl Markdown {
         let should_render_mermaid_diagrams = self.options.render_mermaid_diagrams;
         let should_parse_heading_slugs = self.options.parse_heading_slugs;
         let should_parse_metadata_blocks = self.options.render_metadata_blocks;
+        let should_breaks = self.options.breaks;
+        let should_linkify = self.options.linkify;
+        let should_strip_frontmatter = self.options.strip_frontmatter;
+        let parse_generation = self.source_generation;
         let language_registry = self.language_registry.clone();
         let fallback = self.fallback_code_block_language.clone();
 
@@ -1303,7 +1392,7 @@ impl Markdown {
             if should_parse_links_only {
                 return (
                     ParsedMarkdown {
-                        events: Arc::from(parse_links_only(source.as_ref())),
+                        events: Arc::from(parse_links_only(source.as_ref(), should_linkify)),
                         source,
                         languages_by_name: TreeMap::default(),
                         languages_by_path: TreeMap::default(),
@@ -1321,11 +1410,14 @@ impl Markdown {
                 );
             }
 
-            let parsed = parse_markdown_with_options(
+            let parsed = parse_markdown_with_extended_options(
                 &source,
                 should_parse_html,
                 should_parse_heading_slugs,
                 should_parse_metadata_blocks,
+                should_breaks,
+                should_linkify,
+                should_strip_frontmatter,
             );
             let events = parsed.events;
             let language_names = parsed.language_names;
@@ -1423,6 +1515,7 @@ impl Markdown {
 
             this.update(cx, |this, cx| {
                 this.parsed_markdown = Arc::new(parsed);
+                this.parsed_source_generation = parse_generation;
                 this.images_by_source_offset = images_by_source_offset;
                 if this.active_root_block.is_some_and(|block_index| {
                     block_index >= this.parsed_markdown.root_block_starts.len()
@@ -1731,15 +1824,18 @@ pub fn parse_non_rendered_source_ranges(
 ) -> Vec<Range<usize>> {
     let parsed = if options.parse_links_only {
         ParsedMarkdown {
-            events: Arc::from(parse_links_only(source)),
+            events: Arc::from(parse_links_only(source, options.linkify)),
             ..Default::default()
         }
     } else {
-        let parsed = parse_markdown_with_options(
+        let parsed = parse_markdown_with_extended_options(
             source,
             options.parse_html,
             options.parse_heading_slugs,
             options.render_metadata_blocks,
+            options.breaks,
+            options.linkify,
+            options.strip_frontmatter,
         );
         ParsedMarkdown {
             events: Arc::from(parsed.events),
@@ -2318,10 +2414,16 @@ impl MarkdownElement {
         source: &str,
         metadata_block: &ParsedMetadataBlock,
         markdown_end: usize,
+        force_code_block: bool,
         cx: &App,
     ) {
         let content_range = &metadata_block.content_range;
-        if let Some(rows) = metadata_block.rows.as_deref() {
+        let rows = if force_code_block {
+            None
+        } else {
+            metadata_block.rows.as_deref()
+        };
+        if let Some(rows) = rows {
             builder.push_div(
                 div()
                     .debug_selector(|| "markdown_metadata_block".into())
@@ -2667,10 +2769,26 @@ impl MarkdownElement {
                         && source_index.and_then(|ix| rendered_text.link_for_source_index(ix))
                             == Some(&pressed_link)
                     {
-                        if let Some(open_url) = on_open_url.as_ref() {
-                            open_url(pressed_link.destination_url, window, cx);
-                        } else {
-                            cx.open_url(&pressed_link.destination_url);
+                        // A double click fires two mouse-up link activations;
+                        // ignore a repeat open of the same URL within 350ms.
+                        let now = std::time::Instant::now();
+                        let duplicate_open =
+                            markdown
+                                .last_opened_link
+                                .as_ref()
+                                .is_some_and(|(url, opened_at)| {
+                                    url == &pressed_link.destination_url
+                                        && now.duration_since(*opened_at)
+                                            < Duration::from_millis(350)
+                                });
+                        if !duplicate_open {
+                            markdown.last_opened_link =
+                                Some((pressed_link.destination_url.clone(), now));
+                            if let Some(open_url) = on_open_url.as_ref() {
+                                open_url(pressed_link.destination_url, window, cx);
+                            } else {
+                                cx.open_url(&pressed_link.destination_url);
+                            }
                         }
                     }
                 } else if markdown.selection.pending {
@@ -2805,7 +2923,14 @@ impl Element for MarkdownElement {
             }
         };
 
-        let (parsed_markdown, images, active_root_block, render_mermaid_diagrams, mermaid_state) = {
+        let (
+            parsed_markdown,
+            images,
+            active_root_block,
+            render_mermaid_diagrams,
+            mermaid_state,
+            front_matter_code_block,
+        ) = {
             let markdown = self.markdown.read(cx);
             (
                 markdown.parsed_markdown.clone(),
@@ -2813,6 +2938,7 @@ impl Element for MarkdownElement {
                 markdown.active_root_block,
                 markdown.options.render_mermaid_diagrams,
                 markdown.mermaid_state.clone(),
+                markdown.options.front_matter_code_block,
             )
         };
         let mut builder = MarkdownElementBuilder::new(
@@ -3248,6 +3374,7 @@ impl Element for MarkdownElement {
                                     &parsed_markdown.source,
                                     metadata_block,
                                     markdown_end,
+                                    front_matter_code_block,
                                     cx,
                                 );
                                 rendered_metadata_block = true;
@@ -3629,7 +3756,22 @@ impl Element for MarkdownElement {
 
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         rendered_markdown.element.prepaint(window, cx);
+        // Capture the offset the layout was prepainted at before `autoscroll`
+        // mutates it, and tag the layout with the generation of the parse
+        // that produced the rendered markdown — the current source generation
+        // may already have moved on while this parse was in flight.
+        let layout_offset_y = match &self.autoscroll {
+            AutoscrollBehavior::Controlled(scroll_handle) => scroll_handle.offset().y,
+            AutoscrollBehavior::Propagate => Pixels::ZERO,
+        };
         self.autoscroll(&rendered_markdown.text, window, cx);
+        self.markdown.update(cx, |markdown, _| {
+            markdown.last_rendered_text = Some((
+                markdown.parsed_source_generation,
+                layout_offset_y,
+                rendered_markdown.text.clone(),
+            ));
+        });
         hitbox
     }
 
@@ -5543,6 +5685,7 @@ impl InputHandler for MarkdownInputHandler {
 
 #[cfg(test)]
 mod tests {
+    use super::parser::parse_markdown_with_options;
     use super::*;
     use gpui::{
         Background, DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphId, LineLayout,
@@ -6323,6 +6466,85 @@ mod tests {
             cx,
         );
         assert_eq!(rendered.text_for_range(0..24), "title\nPost\nBody");
+    }
+
+    #[gpui::test]
+    fn test_frontmatter_hidden_when_metadata_blocks_not_rendered(cx: &mut TestAppContext) {
+        let rendered = render_markdown_with_options(
+            "---\ntitle: Post\n---\nBody",
+            None,
+            MarkdownOptions {
+                render_metadata_blocks: false,
+                strip_frontmatter: true,
+                ..Default::default()
+            },
+            cx,
+        );
+        let text: String = rendered
+            .lines
+            .iter()
+            .map(|line| line.layout.wrapped_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("title") && !text.contains("Post"),
+            "hidden front matter must not render, got: {text:?}"
+        );
+        assert_eq!(text, "Body");
+    }
+
+    #[gpui::test]
+    fn test_frontmatter_kept_in_body_without_strip_frontmatter(cx: &mut TestAppContext) {
+        let rendered = render_markdown_with_options(
+            "---\ntitle: Post\n---\nBody",
+            None,
+            MarkdownOptions {
+                render_metadata_blocks: false,
+                strip_frontmatter: false,
+                ..Default::default()
+            },
+            cx,
+        );
+        let text: String = rendered
+            .lines
+            .iter()
+            .map(|line| line.layout.wrapped_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("title: Post"),
+            "without strip_frontmatter the YAML candidate stays in the body, got: {text:?}"
+        );
+        assert!(text.contains("Body"), "body should render, got: {text:?}");
+    }
+
+    #[gpui::test]
+    fn test_frontmatter_code_block_renders_flat_yaml_as_code(cx: &mut TestAppContext) {
+        let rendered = render_markdown_with_options(
+            "---\ntitle: Post\n---\nBody",
+            None,
+            MarkdownOptions {
+                render_metadata_blocks: true,
+                front_matter_code_block: true,
+                ..Default::default()
+            },
+            cx,
+        );
+        let text: String = rendered
+            .lines
+            .iter()
+            .map(|line| line.layout.wrapped_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("title: Post"),
+            "code-block front matter should keep the raw YAML line, got: {text:?}"
+        );
+        assert!(
+            !text.contains("title\nPost"),
+            "code-block front matter should not render as a table, got: {text:?}"
+        );
+        assert!(text.contains("Body"), "body should render, got: {text:?}");
     }
 
     #[gpui::test]

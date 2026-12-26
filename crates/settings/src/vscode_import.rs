@@ -212,7 +212,7 @@ impl VsCodeSettings {
             helix_mode: None,
             hide_mouse: None,
             image_viewer: None,
-            markdown_preview: None,
+            markdown_preview: self.markdown_preview_settings_content(),
             journal: None,
             language_models: None,
             line_indicator_format: None,
@@ -249,6 +249,38 @@ impl VsCodeSettings {
             feature_flags: None,
             instrumentation: None,
         }
+    }
+
+    fn markdown_preview_settings_content(&self) -> Option<MarkdownPreviewSettingsContent> {
+        let (font_family, _) = self.read_fonts("markdown.preview.fontFamily");
+        skip_default(MarkdownPreviewSettingsContent {
+            font_size: self
+                .read_f32("markdown.preview.fontSize")
+                .map(FontSize::from),
+            font_family,
+            scroll_preview_with_editor: self.read_bool("markdown.preview.scrollPreviewWithEditor"),
+            scroll_editor_with_preview: self.read_bool("markdown.preview.scrollEditorWithPreview"),
+            mark_editors_selection: self.read_bool("markdown.preview.markEditorsSelection"),
+            double_click_to_switch_to_editor: self
+                .read_bool("markdown.preview.doubleClickToSwitchToEditor"),
+            open_markdown_links_in_preview: self.read_enum(
+                "markdown.preview.openMarkdownLinks",
+                |s| match s {
+                    "inPreview" => Some(true),
+                    "inEditor" => Some(false),
+                    _ => None,
+                },
+            ),
+            breaks: self.read_bool("markdown.preview.breaks"),
+            linkify: self.read_bool("markdown.preview.linkify"),
+            front_matter: self.read_enum("markdown.preview.frontMatter", |s| match s {
+                "table" => Some(FrontMatterMode::Table),
+                "codeblock" | "codeBlock" => Some(FrontMatterMode::CodeBlock),
+                "hide" => Some(FrontMatterMode::Hide),
+                _ => None,
+            }),
+            ..Default::default()
+        })
     }
 
     fn agent_settings_content(&self) -> Option<AgentSettingsContent> {
@@ -1249,6 +1281,65 @@ mod tests {
             .unwrap()
             .settings_content()
             .reduce_motion
+    }
+
+    #[test]
+    fn test_import_markdown_preview_settings() -> Result<()> {
+        let content = serde_json::json!({
+            "markdown.preview.fontSize": 16,
+            "markdown.preview.fontFamily": "Fira Code, monospace",
+            "markdown.preview.scrollPreviewWithEditor": false,
+            "markdown.preview.scrollEditorWithPreview": false,
+            "markdown.preview.markEditorsSelection": true,
+            "markdown.preview.doubleClickToSwitchToEditor": true,
+            "markdown.preview.openMarkdownLinks": "inEditor",
+            "markdown.preview.breaks": true,
+            "markdown.preview.linkify": false,
+            "markdown.preview.frontMatter": "hide",
+        });
+        let imported =
+            VsCodeSettings::from_str(&content.to_string(), VsCodeSettingsSource::VsCode)?
+                .settings_content();
+        let markdown_preview = imported
+            .markdown_preview
+            .expect("markdown preview imported");
+        assert_eq!(markdown_preview.font_size, Some(FontSize::from(16.0)));
+        assert_eq!(
+            markdown_preview.font_family,
+            Some(FontFamilyName::from("Fira Code".to_string()))
+        );
+        assert_eq!(markdown_preview.scroll_preview_with_editor, Some(false));
+        assert_eq!(markdown_preview.scroll_editor_with_preview, Some(false));
+        assert_eq!(markdown_preview.mark_editors_selection, Some(true));
+        assert_eq!(
+            markdown_preview.double_click_to_switch_to_editor,
+            Some(true)
+        );
+        assert_eq!(markdown_preview.open_markdown_links_in_preview, Some(false));
+        assert_eq!(markdown_preview.breaks, Some(true));
+        assert_eq!(markdown_preview.linkify, Some(false));
+        assert_eq!(markdown_preview.front_matter, Some(FrontMatterMode::Hide));
+
+        let in_preview = serde_json::json!({
+            "markdown.preview.openMarkdownLinks": "inPreview",
+            "markdown.preview.frontMatter": "codeblock",
+        });
+        let imported =
+            VsCodeSettings::from_str(&in_preview.to_string(), VsCodeSettingsSource::VsCode)?
+                .settings_content();
+        let markdown_preview = imported
+            .markdown_preview
+            .expect("markdown preview imported");
+        assert_eq!(markdown_preview.open_markdown_links_in_preview, Some(true));
+        assert_eq!(
+            markdown_preview.front_matter,
+            Some(FrontMatterMode::CodeBlock)
+        );
+
+        let empty =
+            VsCodeSettings::from_str("{}", VsCodeSettingsSource::VsCode)?.settings_content();
+        assert_eq!(empty.markdown_preview, None);
+        Ok(())
     }
 
     #[test]

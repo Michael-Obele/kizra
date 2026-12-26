@@ -74,12 +74,17 @@ upstream = "zed-industries/zed"
 "crates/onboarding/src/onboarding.rs" = { owner = "ui", max_lines = 1, reason = "Product-facing Kizra strings." }
 "crates/title_bar/src/title_bar.rs" = { owner = "ui", max_lines = 3, reason = "Product-facing Kizra strings." }
 "crates/util/src/util.rs" = { owner = "ui", max_lines = 3, reason = "Product-facing Kizra strings." }
-"crates/markdown_preview/src/markdown_preview_view.rs" = { owner = "ui", max_lines = 73, reason = "Apply the fork-owned VS Code-parity markdown preview style behind one call; in-tab preview replacement for clean editors." }
+"crates/markdown_preview/src/markdown_preview_view.rs" = { owner = "ui", max_lines = 299, reason = "Apply the fork-owned VS Code-parity markdown preview style behind one call; in-tab preview replacement for clean editors; VS Code markdown.preview settings surface and two-way scroll sync." }
+"crates/markdown_preview/src/markdown_preview_settings.rs" = { owner = "ui", max_lines = 99, reason = "Runtime mapping for the VS Code markdown.preview settings (scroll sync, selection marker, double-click, links, breaks, linkify, front matter)." }
+"crates/settings_content/src/settings_content.rs" = { owner = "ui", max_lines = 60, reason = "MarkdownPreviewSettingsContent fields and FrontMatterMode enum for the VS Code markdown.preview settings." }
+"crates/markdown/src/markdown.rs" = { owner = "md", max_lines = 234, reason = "MarkdownOptions breaks/linkify/front-matter threading, parse-generation-tagged last prepainted layout for preview scroll sync, and link-open dedupe." }
+"crates/markdown/src/parser.rs" = { owner = "md", max_lines = 150, reason = "Conditional ENABLE_HARDBREAKS union, linkify guard, and opt-in front-matter stripping." }
+"crates/settings/src/vscode_import.rs" = { owner = "ui", max_lines = 89, reason = "Import VS Code markdown.preview.* settings into MarkdownPreviewSettingsContent." }
 "crates/zed/src/main.rs" = { owner = "ui", max_lines = 5, reason = "Product-facing Kizra strings." }
 "crates/zed/src/zed.rs" = { owner = "ui", max_lines = 16, reason = "Product-facing Kizra strings; About close button from kizra_fork::about_close_button." }
 "crates/zed/src/zed/app_menus.rs" = { owner = "ui", max_lines = 4, reason = "Product-facing Kizra strings." }
 "crates/zed/src/zed/move_to_applications.rs" = { owner = "ui", max_lines = 6, reason = "Product-facing Kizra strings." }
-"assets/settings/default.json" = { owner = "theme", max_lines = 68, reason = "Default theme and the readability override." }
+"assets/settings/default.json" = { owner = "theme", max_lines = 84, reason = "Default theme and the readability override; markdown_preview scroll-sync and rendering defaults." }
 "crates/theme/src/theme.rs" = { owner = "theme", max_lines = 7, reason = "Default theme and the readability override." }
 "crates/zed/resources/flatpak/manifest-template.json" = { owner = "packaging", max_lines = 5, reason = "Packaging paths, app ids and artifact names." }
 "crates/zed/resources/snap/snapcraft.yaml.in" = { owner = "packaging", max_lines = 7, reason = "Packaging paths, app ids and artifact names." }

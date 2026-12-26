@@ -273,12 +273,40 @@ fn yaml_frontmatter_candidate(text: &str) -> Option<&str> {
     None
 }
 
+// Retained for the many test call sites; production code uses
+// `parse_markdown_with_extended_options`.
+#[allow(dead_code)]
 pub(crate) fn parse_markdown_with_options(
     text: &str,
     parse_html: bool,
     parse_heading_slugs: bool,
     parse_metadata_blocks: bool,
 ) -> ParsedMarkdownData {
+    parse_markdown_with_extended_options(
+        text,
+        parse_html,
+        parse_heading_slugs,
+        parse_metadata_blocks,
+        false,
+        true,
+        false,
+    )
+}
+
+pub(crate) fn parse_markdown_with_extended_options(
+    text: &str,
+    parse_html: bool,
+    parse_heading_slugs: bool,
+    parse_metadata_blocks: bool,
+    breaks: bool,
+    linkify: bool,
+    strip_frontmatter: bool,
+) -> ParsedMarkdownData {
+    let parse_options = if breaks {
+        PARSE_OPTIONS.union(Options::ENABLE_HARDBREAKS)
+    } else {
+        PARSE_OPTIONS
+    };
     let mut state = ParseState::default();
     let mut language_names = HashSet::default();
     let mut language_paths = HashSet::default();
@@ -292,10 +320,16 @@ pub(crate) fn parse_markdown_with_options(
     let mut current_metadata_block_start = None;
     let mut metadata_block_content_range: Option<Range<usize>> = None;
     let mut frontmatter = Vec::new();
-    if parse_metadata_blocks && let Some(candidate) = yaml_frontmatter_candidate(text) {
+    let mut detected_frontmatter_end = None;
+    // Detection runs when metadata blocks render, or when front matter is
+    // explicitly stripped. Otherwise the candidate is parsed as body content,
+    // preserving the historical behavior for consumers that never opted in.
+    if (parse_metadata_blocks || strip_frontmatter)
+        && let Some(candidate) = yaml_frontmatter_candidate(text)
+    {
         let mut parser = Parser::new_ext(
             candidate,
-            PARSE_OPTIONS.union(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS),
+            parse_options.union(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS),
         )
         .into_offset_iter()
         .peekable();
@@ -306,12 +340,18 @@ pub(crate) fn parse_markdown_with_options(
             range,
         )) = parser.peek()
         {
-            let frontmatter_end = range.end;
-            frontmatter.extend(parser.take_while(|(_, range)| range.start < frontmatter_end));
+            // The candidate is detected even when metadata blocks are not
+            // rendered, so hidden front matter is skipped instead of being
+            // parsed as body content.
+            detected_frontmatter_end = Some(range.end);
+            if parse_metadata_blocks {
+                let frontmatter_end = range.end;
+                frontmatter.extend(parser.take_while(|(_, range)| range.start < frontmatter_end));
+            }
         }
     }
-    let body_start = frontmatter.last().map_or(0, |(_, range)| range.end);
-    let parser = Parser::new_ext(&text[body_start..], PARSE_OPTIONS);
+    let body_start = detected_frontmatter_end.unwrap_or(0);
+    let parser = Parser::new_ext(&text[body_start..], parse_options);
     let mut link_definition_spans = parser
         .reference_definitions()
         .iter()
@@ -612,7 +652,7 @@ pub(crate) fn parse_markdown_with_options(
 
                 let mut ranges = ranges.into_iter().peekable();
 
-                if !within_link && !within_code_block {
+                if linkify && !within_link && !within_code_block {
                     let mut finder = LinkFinder::new();
                     finder.kinds(&[linkify::LinkKind::Url]);
 
@@ -779,7 +819,14 @@ fn build_footnote_definitions(
     definitions
 }
 
-pub fn parse_links_only(text: &str) -> Vec<(Range<usize>, MarkdownEvent)> {
+pub fn parse_links_only(text: &str, linkify: bool) -> Vec<(Range<usize>, MarkdownEvent)> {
+    if !linkify {
+        return if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![(0..text.len(), MarkdownEvent::Text)]
+        };
+    }
     let mut events = Vec::new();
     let mut finder = LinkFinder::new();
     finder.kinds(&[linkify::LinkKind::Url]);
@@ -2080,5 +2127,100 @@ mod tests {
                 "unrecognized inline HTML \"{input}\" should not emit HardBreak"
             );
         }
+    }
+
+    #[test]
+    fn test_breaks_option_emits_hard_break_for_single_newline() {
+        let with_breaks = parse_markdown_with_extended_options(
+            "one\ntwo", false, false, false, true, true, false,
+        );
+        assert!(
+            with_breaks
+                .events
+                .iter()
+                .any(|(_, event)| matches!(event, MarkdownEvent::HardBreak)),
+            "breaks should turn a single newline into a hard break: {:?}",
+            with_breaks.events
+        );
+        assert!(
+            !with_breaks
+                .events
+                .iter()
+                .any(|(_, event)| matches!(event, MarkdownEvent::SoftBreak))
+        );
+
+        let without_breaks = parse_markdown_with_extended_options(
+            "one\ntwo", false, false, false, false, true, false,
+        );
+        assert!(
+            without_breaks
+                .events
+                .iter()
+                .any(|(_, event)| matches!(event, MarkdownEvent::SoftBreak)),
+            "without breaks a single newline stays a soft break: {:?}",
+            without_breaks.events
+        );
+    }
+
+    #[test]
+    fn test_linkify_option_controls_bare_url_links() {
+        let source = "visit https://zed.dev now";
+        let linkified =
+            parse_markdown_with_extended_options(source, false, false, false, false, true, false);
+        assert!(
+            linkified.events.iter().any(|(_, event)| matches!(
+                event,
+                MarkdownEvent::Start(MarkdownTag::Link {
+                    link_type: LinkType::Autolink,
+                    ..
+                })
+            )),
+            "linkify should turn the bare URL into an autolink: {:?}",
+            linkified.events
+        );
+
+        let plain =
+            parse_markdown_with_extended_options(source, false, false, false, false, false, false);
+        assert!(
+            !plain
+                .events
+                .iter()
+                .any(|(_, event)| matches!(event, MarkdownEvent::Start(MarkdownTag::Link { .. }))),
+            "with linkify off the bare URL stays plain text: {:?}",
+            plain.events
+        );
+    }
+
+    #[test]
+    fn test_strip_frontmatter_option_controls_yaml_candidate_skip() {
+        let source = "---\ntitle: Post\n---\nBody";
+        let stripped =
+            parse_markdown_with_extended_options(source, false, false, false, false, true, true);
+        assert!(
+            !stripped.events.iter().any(|(range, event)| {
+                matches!(event, MarkdownEvent::Text) && source[range.clone()].contains("title")
+            }),
+            "stripped front matter should produce no title text events: {:?}",
+            stripped.events
+        );
+        assert!(
+            stripped
+                .events
+                .iter()
+                .any(|(range, event)| matches!(event, MarkdownEvent::Text)
+                    && &source[range.clone()] == "Body"),
+            "body should still parse when front matter is stripped: {:?}",
+            stripped.events
+        );
+
+        let kept =
+            parse_markdown_with_extended_options(source, false, false, false, false, true, false);
+        assert!(
+            kept.events.iter().any(|(range, event)| {
+                matches!(event, MarkdownEvent::Text) && source[range.clone()].contains("title")
+            }),
+            "without strip_frontmatter the YAML candidate stays in the body: {:?}",
+            kept.events
+        );
     }
 }

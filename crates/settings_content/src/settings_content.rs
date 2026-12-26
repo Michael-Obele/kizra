@@ -1513,6 +1513,33 @@ pub enum LineIndicatorFormat {
     Long,
 }
 
+/// How YAML front matter is rendered in the markdown preview.
+#[with_fallible_options]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    Default,
+    PartialEq,
+    Eq,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FrontMatterMode {
+    /// Render front matter as a table.
+    #[default]
+    Table,
+    /// Render front matter as a code block.
+    CodeBlock,
+    /// Do not render front matter.
+    Hide,
+}
+
 /// The settings for the markdown preview.
 #[with_fallible_options]
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, Default, PartialEq)]
@@ -1550,6 +1577,39 @@ pub struct MarkdownPreviewSettingsContent {
     ///
     /// Default: 800
     pub max_width: Option<PixelSetting>,
+    /// Whether the preview scrolls when the editor selection moves.
+    ///
+    /// Default: true
+    pub scroll_preview_with_editor: Option<bool>,
+    /// Whether the editor scrolls when the preview is scrolled.
+    ///
+    /// Default: true
+    pub scroll_editor_with_preview: Option<bool>,
+    /// Whether to mark the editor's current block in the preview.
+    ///
+    /// Default: false
+    pub mark_editors_selection: Option<bool>,
+    /// Whether double-clicking the preview (outside a link) switches back to
+    /// the editor.
+    ///
+    /// Default: false
+    pub double_click_to_switch_to_editor: Option<bool>,
+    /// Whether Markdown links open in the preview instead of the editor.
+    ///
+    /// Default: true
+    pub open_markdown_links_in_preview: Option<bool>,
+    /// Whether single line breaks in the source render as line breaks.
+    ///
+    /// Default: false
+    pub breaks: Option<bool>,
+    /// Whether bare URLs in the source are rendered as links.
+    ///
+    /// Default: true
+    pub linkify: Option<bool>,
+    /// How YAML front matter is rendered in the preview.
+    ///
+    /// Default: "table"
+    pub front_matter: Option<FrontMatterMode>,
 }
 
 /// The settings for the image viewer.
