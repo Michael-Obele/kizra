@@ -1849,7 +1849,7 @@ pub(crate) async fn find_markdown_local_link(
     if snapshot.len() > MAX_MARKDOWN_LOCAL_LINK_SCAN_BYTES {
         return None;
     }
-    let links = cx.update(|_, cx| markdown_local_links_cached(&snapshot, cx));
+    let links = cx.update(|_, cx| markdown_local_links_cached(&snapshot, cx)).ok()?;
     let link = links
         .iter()
         .find(|link| link.usage_range.start <= offset && offset <= link.usage_range.end)?
