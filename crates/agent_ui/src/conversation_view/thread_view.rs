@@ -43,7 +43,7 @@ use language_model::{
     LanguageModelProvider, LanguageModelProviderId, LanguageModelRegistry, Speed,
 };
 use notifications::status_toast::StatusToast;
-use project::ResolvedPath;
+use project::{ResolvedPath, git_store::Repository};
 use settings::update_settings_file_with_completion;
 use ui::{
     ButtonLike, CalloutBorderPosition, Checkbox, Indicator, SpinnerLabel, SpinnerVariant,
@@ -774,6 +774,12 @@ pub struct ThreadView {
     pub editor_expanded: bool,
     pub should_be_following: bool,
     pub editing_message: Option<usize>,
+    /// Per-request checkpoint restore awaiting its confirming click:
+    /// `(entry_ix, clicked_at)`. Expires after a few seconds.
+    pub confirming_restore: Option<(usize, Instant)>,
+    /// A checkpoint restore is in flight; disables restore buttons and
+    /// re-entry until it settles (success or failure).
+    pub restore_in_progress: bool,
     pub message_queue: MessageQueue,
     pub turn_fields: TurnFields,
     pub discarded_partial_edits: HashSet<acp_v2::ToolCallId>,
@@ -1385,6 +1391,8 @@ impl ThreadView {
             editor_expanded: false,
             should_be_following: false,
             editing_message: None,
+            confirming_restore: None,
+            restore_in_progress: false,
             message_queue: MessageQueue::default(),
             turn_fields: TurnFields::default(),
             discarded_partial_edits: HashSet::default(),
@@ -2319,6 +2327,16 @@ impl ThreadView {
     }
 
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A checkpoint restore owns the workspace and the tail of the
+        // conversation right now; a submission here would race it (TOCTOU).
+        if self.restore_in_progress {
+            self.show_checkpoint_toast(
+                "Wait for the checkpoint restore to finish.".to_string(),
+                false,
+                cx,
+            );
+            return;
+        }
         if self.message_editor.read(cx).editor().read(cx).read_only(cx) {
             self.handle_thread_error(
                 anyhow!(
@@ -2436,6 +2454,27 @@ impl ThreadView {
         cx.spawn_in(window, async move |this, cx| {
             let (mut content, tracked_buffers) = contents.await?;
 
+            // If a checkpoint restore started while contents resolved, leave
+            // the editor untouched (and queue nothing) so the typed command
+            // is still there to send after the restore.
+            let restore_in_progress = this
+                .update(cx, |this, cx| {
+                    if this.restore_in_progress {
+                        this.show_checkpoint_toast(
+                            "Wait for the checkpoint restore to finish.".to_string(),
+                            false,
+                            cx,
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if restore_in_progress {
+                return Ok(());
+            }
+
             cx.update(|window, cx| {
                 message_editor.update(cx, |message_editor, cx| {
                     message_editor.clear(window, cx);
@@ -2482,6 +2521,16 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Belt-and-braces with the guard in `send`: queued/regenerate paths
+        // reach submission through here bypassing `send`.
+        if self.restore_in_progress {
+            self.show_checkpoint_toast(
+                "Wait for the checkpoint restore to finish.".to_string(),
+                false,
+                cx,
+            );
+            return;
+        }
         let contents = self.resolve_message_contents(&message_editor, cx);
 
         self.thread_error.take();
@@ -2499,10 +2548,31 @@ impl ThreadView {
                 .ok();
         }
 
-        let contents_task = cx.spawn_in(window, async move |_this, cx| {
+        let contents_task = cx.spawn_in(window, async move |this, cx| {
             let (contents, tracked_buffers) = contents.await?;
 
             if contents.is_empty() {
+                return Ok(None);
+            }
+
+            // A checkpoint restore may have started while contents were
+            // resolving. Returning None here leaves the typed text in the
+            // editor unsent instead of clearing it into a dropped send.
+            let restore_in_progress = this
+                .update(cx, |this, cx| {
+                    if this.restore_in_progress {
+                        this.show_checkpoint_toast(
+                            "Wait for the checkpoint restore to finish.".to_string(),
+                            false,
+                            cx,
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if restore_in_progress {
                 return Ok(None);
             }
 
@@ -2611,6 +2681,33 @@ impl ThreadView {
                         thread.set_provisional_title(title, cx);
                     })?;
                 }
+            }
+
+            // Checkpoint restore owns the workspace right now: refuse to
+            // start a turn that would race it. Callers that consume their
+            // message before send_content have their own pre-checks (queue
+            // peek guards leave entries intact; `send_impl` defers clearing
+            // the editor), so firing here means a message was consumed in
+            // the race window and is lost — log it before toasting.
+            let restore_blocked = this
+                .update(cx, |this, cx| {
+                    if this.restore_in_progress {
+                        this.show_checkpoint_toast(
+                            "Wait for the checkpoint restore to finish.".to_string(),
+                            false,
+                            cx,
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if restore_blocked {
+                log::warn!(
+                    "kizra-fork: dropped a message submission that raced a checkpoint restore"
+                );
+                return Ok(());
             }
 
             let turn_start_time = Instant::now();
@@ -2919,6 +3016,14 @@ impl ThreadView {
     }
 
     pub fn retry_generation(&mut self, cx: &mut Context<Self>) {
+        if self.restore_in_progress {
+            self.show_checkpoint_toast(
+                "Wait for the checkpoint restore to finish.".to_string(),
+                false,
+                cx,
+            );
+            return;
+        }
         self.thread_error.take();
 
         let thread = &self.thread;
@@ -2958,6 +3063,16 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Guard before the rewind below: it is destructive on its own, and
+        // the trailing `send_impl` guard would only stop the resend.
+        if self.restore_in_progress {
+            self.show_checkpoint_toast(
+                "Wait for the checkpoint restore to finish.".to_string(),
+                false,
+                cx,
+            );
+            return;
+        }
         if self.is_loading_contents || !self.can_edit_user_message(entry_ix, cx) {
             return;
         }
@@ -3025,6 +3140,296 @@ impl ThreadView {
             anyhow::Ok(())
         })
         .detach_and_log_err(cx);
+    }
+
+    /// Restores the per-request checkpoint recorded before the user message
+    /// at `entry_ix`. Requires a confirming second click within 5s. Order:
+    /// resolve every repository (by recorded working directory) and list
+    /// files created since the snapshot, truncate the chat to just after
+    /// that message (cancelling any turn and rejecting its action-log
+    /// edits; the prompt itself is kept, unlike `rewind`), then delete the
+    /// created files and restore each repository's staged/unstaged trees.
+    /// Truncating first means a failure mid-restore leaves the chat already
+    /// truncated — the toast says the checkpoint was partially restored and
+    /// no checkpoints are cleared.
+    pub fn restore_checkpoint(
+        &mut self,
+        entry_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_subagent()
+            || self.restore_in_progress
+            || !kizra_fork::checkpoints::enabled(cx)
+        {
+            return;
+        }
+
+        let now = Instant::now();
+        let confirmed = matches!(
+            self.confirming_restore,
+            Some((confirming_ix, clicked_at))
+                if confirming_ix == entry_ix
+                    && now.duration_since(clicked_at) <= Duration::from_secs(5)
+        );
+        if !confirmed {
+            self.confirming_restore = Some((entry_ix, now));
+            cx.notify();
+            return;
+        }
+        self.confirming_restore = None;
+
+        if self.thread.read(cx).status() != ThreadStatus::Idle {
+            self.show_checkpoint_toast(
+                "Stop the current response before restoring a checkpoint.".to_string(),
+                false,
+                cx,
+            );
+            return;
+        }
+
+        let thread = self.thread.clone();
+
+        let Some(client_id) = thread.update(cx, |thread, _| {
+            thread
+                .entries()
+                .get(entry_ix)?
+                .user_message()?
+                .client_id
+                .clone()
+        }) else {
+            return;
+        };
+
+        let session_id = self.session_id.0.to_string();
+        let message_id = client_id.message_id().0.to_string();
+        let Some(checkpoints) = kizra_fork::checkpoints::checkpoint_for(cx, &session_id, &message_id)
+        else {
+            return;
+        };
+
+        // Client ids of every user message after the restored one, collected
+        // before truncation so only their checkpoints are dropped afterwards.
+        let later_message_ids: Vec<String> = thread
+            .read(cx)
+            .entries()
+            .iter()
+            .skip(entry_ix + 1)
+            .filter_map(|entry| entry.user_message())
+            .filter_map(|message| message.client_id.as_ref())
+            .map(|client_id| client_id.message_id().0.to_string())
+            .collect();
+
+        let Some(project) = self.project.upgrade() else {
+            return;
+        };
+        let fs = project.read(cx).fs().clone();
+
+        // Pre-resolve every repository against the current project, pinned
+        // by the working directory recorded at snapshot time (id only as a
+        // fallback for checkpoints without one). Any miss aborts the whole
+        // restore before anything is truncated or deleted.
+        let mut resolved: Vec<(kizra_fork::checkpoints::RepoCheckpoint, Entity<Repository>)> =
+            Vec::new();
+        {
+            let git_store = project.read(cx).git_store().read(cx);
+            let mut by_workdir: std::collections::HashMap<String, Entity<Repository>> =
+                std::collections::HashMap::new();
+            let mut by_id: std::collections::HashMap<u64, Entity<Repository>> =
+                std::collections::HashMap::new();
+            for (repository_id, repository) in git_store.repositories().iter() {
+                let workdir = repository
+                    .read(cx)
+                    .snapshot()
+                    .work_directory_abs_path
+                    .to_string_lossy()
+                    .into_owned();
+                by_workdir.insert(workdir, repository.clone());
+                by_id.insert(repository_id.0, repository.clone());
+            }
+            for checkpoint in checkpoints {
+                let repository = if checkpoint.workdir.is_empty() {
+                    by_id.get(&checkpoint.repository_id)
+                } else {
+                    by_workdir.get(&checkpoint.workdir)
+                };
+                let Some(repository) = repository else {
+                    self.show_checkpoint_toast(
+                        format!(
+                            "Could not restore checkpoint: repository {} is not in this project.",
+                            if checkpoint.workdir.is_empty() {
+                                checkpoint.repository_id.to_string()
+                            } else {
+                                checkpoint.workdir.clone()
+                            }
+                        ),
+                        false,
+                        cx,
+                    );
+                    return;
+                };
+                resolved.push((checkpoint, repository.clone()));
+            }
+        }
+
+        self.restore_in_progress = true;
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            // Pre-flight: list files created since each snapshot. Any failure
+            // aborts before the chat is truncated.
+            let mut created_files: Vec<Vec<String>> = Vec::with_capacity(resolved.len());
+            let mut failure: Option<String> = None;
+            for (checkpoint, repository) in &resolved {
+                let unstaged_sha = checkpoint.unstaged_sha.clone();
+                let list_rx = repository.update(cx, |repository, _cx| {
+                    repository.checkpoint_created_files(unstaged_sha)
+                });
+                match list_rx
+                    .await
+                    .map_err(|_| anyhow::anyhow!("checkpoint_created_files canceled"))
+                    .and_then(|result| result)
+                {
+                    Ok(files) => created_files.push(files),
+                    Err(error) => {
+                        failure = Some(format!(
+                            "Could not list files created since the checkpoint: {error:#}"
+                        ));
+                        break;
+                    }
+                }
+            }
+
+            // Truncate first: cancels any turn and rejects the removed
+            // entries' action-log edits before files are touched.
+            if failure.is_none() {
+                let truncate_result = thread
+                    .update(cx, |thread, cx| {
+                        thread.truncate_after_user_message(client_id.clone(), cx)
+                    })
+                    .await;
+                if let Err(error) = truncate_result {
+                    failure = Some(format!(
+                        "Could not truncate the conversation for checkpoint restore: {error:#}"
+                    ));
+                }
+            }
+
+            // Recheck right before touching files: a turn that started after
+            // the truncate (or one the truncate failed to cancel) must not
+            // race the restore. Checkpoints are kept on this abort path.
+            if failure.is_none() && thread.read(cx).status() != ThreadStatus::Idle {
+                failure = Some(
+                    "Checkpoint restore aborted: a response is running; files were not restored and checkpoints were kept."
+                        .to_string(),
+                );
+            }
+
+            // Delete files created after the snapshot (`read-tree -u` cannot
+            // remove untracked files), then restore each repository's trees.
+            // The chat is already truncated at this point, so a failure here
+            // is reported as a partial restore and checkpoints are kept.
+            if failure.is_none() {
+                for ((checkpoint, repository), created) in
+                    resolved.iter().zip(created_files.iter())
+                {
+                    // Never join onto an empty workdir: that would resolve
+                    // against the process working directory. Skip deletion
+                    // (the read-tree restore below still runs).
+                    let created: &[String] = if checkpoint.workdir.is_empty() {
+                        log::warn!(
+                            "kizra-fork: checkpoint for repository {} has no recorded workdir; skipping created-file deletion",
+                            checkpoint.repository_id
+                        );
+                        &[]
+                    } else {
+                        created
+                    };
+                    let workdir = Path::new(&checkpoint.workdir);
+                    for relative in created {
+                        let path = workdir.join(relative);
+                        if let Err(error) = fs
+                            .remove_file(
+                                &path,
+                                fs::RemoveOptions {
+                                    recursive: false,
+                                    ignore_if_not_exists: true,
+                                },
+                            )
+                            .await
+                        {
+                            failure = Some(format!(
+                                "Checkpoint partially restored; could not delete {}: {error:#}",
+                                path.display()
+                            ));
+                            break;
+                        }
+                    }
+                    if failure.is_some() {
+                        break;
+                    }
+                    let restore_rx = repository.update(cx, |repository, _cx| {
+                        repository.restore_archive_checkpoint(
+                            checkpoint.staged_sha.clone(),
+                            checkpoint.unstaged_sha.clone(),
+                        )
+                    });
+                    if let Err(error) = restore_rx
+                        .await
+                        .map_err(|_| anyhow::anyhow!("restore_archive_checkpoint canceled"))
+                        .and_then(|result| result)
+                    {
+                        failure = Some(format!(
+                            "Checkpoint partially restored; could not restore {}: {error:#}",
+                            checkpoint.workdir
+                        ));
+                        break;
+                    }
+                }
+            }
+
+            this.update_in(cx, |this, _window, cx| {
+                this.restore_in_progress = false;
+                this.confirming_restore = None;
+                if let Some(failure) = failure {
+                    this.show_checkpoint_toast(failure, false, cx);
+                } else {
+                    kizra_fork::checkpoints::remove_session_messages(
+                        cx,
+                        &session_id,
+                        &later_message_ids,
+                    );
+                    this.show_checkpoint_toast("Checkpoint restored.".to_string(), true, cx);
+                }
+                cx.notify();
+            })?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn show_checkpoint_toast(&self, message: String, success: bool, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        workspace.update(cx, |workspace, cx| {
+            let toast = StatusToast::new(message, cx, |this, _cx| {
+                if success {
+                    this.icon(
+                        Icon::new(IconName::Check)
+                            .size(IconSize::Small)
+                            .color(Color::Success),
+                    )
+                } else {
+                    this.icon(
+                        Icon::new(IconName::Close)
+                            .size(IconSize::Small)
+                            .color(Color::Error),
+                    )
+                }
+            });
+            workspace.toggle_status_toast(toast, cx);
+        });
     }
 
     // message queueing
@@ -3233,6 +3638,11 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // Restore truncate stops generation, which is exactly what fires
+        // this auto-dispatch; leave the queue intact while restoring.
+        if self.restore_in_progress {
+            return false;
+        }
         if self.thread.read(cx).foreground_activity() != ForegroundActivity::Idle
             || self.is_loading_contents
         {
@@ -3263,6 +3673,14 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.restore_in_progress {
+            self.show_checkpoint_toast(
+                "Wait for the checkpoint restore to finish.".to_string(),
+                false,
+                cx,
+            );
+            return;
+        }
         if !self.validate_queued_entry(id, cx) {
             return;
         }
@@ -3282,6 +3700,19 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The entry was already removed from the queue by the caller; put it
+        // back intact instead of sending (or dropping) it mid-restore.
+        if self.restore_in_progress {
+            self.message_queue.restore_after_failed_send(entry);
+            self.sync_queue_flag_to_native_thread(cx);
+            self.show_checkpoint_toast(
+                "Wait for the checkpoint restore to finish.".to_string(),
+                false,
+                cx,
+            );
+            return;
+        }
+
         self.sync_queue_flag_to_native_thread(cx);
 
         cx.emit(AcpThreadViewEvent::Interacted);
@@ -7921,6 +8352,19 @@ impl ThreadView {
                     .iter()
                     .all(acp_thread::content::can_convert_to_v1);
                 let is_editable = can_rewind && source_is_representable;
+                let has_checkpoint = !is_subagent
+                    && kizra_fork::checkpoints::enabled(cx)
+                    && message.client_id.as_ref().is_some_and(|client_id| {
+                        kizra_fork::checkpoints::checkpoint_for(
+                            cx,
+                            &self.session_id.0,
+                            &client_id.message_id().0,
+                        )
+                        .is_some()
+                    });
+                let confirming_restore = self.confirming_restore.is_some_and(|(ix, clicked_at)| {
+                    ix == entry_ix && clicked_at.elapsed() <= Duration::from_secs(5)
+                });
                 let agent_name = if is_subagent {
                     "subagents".into()
                 } else {
@@ -8060,6 +8504,30 @@ impl ThreadView {
                                 }
                             }),
                     )
+                    .when(has_checkpoint, |this| {
+                        this.child(
+                            h_flex()
+                                .justify_end()
+                                .child(
+                                    Button::new(
+                                        ("restore-checkpoint", entry_ix),
+                                        if confirming_restore {
+                                            "Confirm restore checkpoint"
+                                        } else {
+                                            "Restore checkpoint"
+                                        },
+                                    )
+                                    .label_size(LabelSize::Small)
+                                    .disabled(self.restore_in_progress)
+                                    .tooltip(Tooltip::text(
+                                        "Restore workspace files to before this message (including deleting files created after it) and remove the conversation after it.",
+                                    ))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.restore_checkpoint(entry_ix, window, cx);
+                                    })),
+                                ),
+                        )
+                    })
                     .into_any()
             }
             AgentThreadEntry::AssistantMessage(AssistantMessage {

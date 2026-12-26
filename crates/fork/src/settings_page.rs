@@ -3,7 +3,7 @@
 use gpui::App;
 
 use crate::{
-    chat_participants, chat_sticky, copilotignore, custom_agents, markdown_preview,
+    chat_participants, chat_sticky, checkpoints, copilotignore, custom_agents, markdown_preview,
     new_thread_button, permissions, prompt_files, skills_dirs, slash_prompts, vscode,
     vscode_import,
 };
@@ -29,7 +29,7 @@ struct Feature {
     set_enabled: fn(bool, &mut App) -> bool,
 }
 
-const FEATURES: [Feature; 13] = [
+const FEATURES: [Feature; 14] = [
     Feature {
         id: "permissions_presets_enabled",
         title: "Permission Presets",
@@ -121,6 +121,13 @@ const FEATURES: [Feature; 13] = [
         is_enabled: chat_participants::enabled,
         set_enabled: chat_participants::set_enabled,
     },
+    Feature {
+        id: "chat_checkpoints_enabled",
+        title: "Per-Request Checkpoints",
+        description: "Snapshots workspace files before each chat turn so a turn can be restored.",
+        is_enabled: checkpoints::enabled,
+        set_enabled: checkpoints::set_enabled,
+    },
 ];
 
 pub fn rows(cx: &App) -> Vec<SettingsRow> {
@@ -158,6 +165,7 @@ mod tests {
         assert_eq!(
             ids,
             [
+                "chat_checkpoints_enabled",
                 "chat_copilotignore_enabled",
                 "chat_custom_agents_enabled",
                 "chat_participants_enabled",
@@ -226,7 +234,8 @@ mod tests {
         assert!(feature("chat_vscode_import_enabled").is_some());
         assert!(feature("chat_custom_agents_enabled").is_some());
         assert!(feature("chat_participants_enabled").is_some());
-        assert_eq!(FEATURES.len(), 13);
+        assert!(feature("chat_checkpoints_enabled").is_some());
+        assert_eq!(FEATURES.len(), 14);
         assert!(feature("Permission Presets").is_none());
         assert!(feature("").is_none());
     }

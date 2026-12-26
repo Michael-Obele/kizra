@@ -9833,6 +9833,29 @@ impl Repository {
         )
     }
 
+    /// Lists files created since the checkpoint identified by `unstaged_sha`
+    /// (present now, absent from its tree). Local only; remote repositories
+    /// have no proto for this listing yet and fail closed.
+    pub fn checkpoint_created_files(
+        &mut self,
+        unstaged_sha: String,
+    ) -> oneshot::Receiver<Result<Vec<String>>> {
+        self.send_job(
+            "checkpoint_created_files",
+            None,
+            move |repo, _cx| async move {
+                match repo {
+                    RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+                        backend.checkpoint_created_files(unstaged_sha).await
+                    }
+                    RepositoryState::Remote(_) => Err(anyhow::anyhow!(
+                        "checkpoint file listing is not supported for remote repositories"
+                    )),
+                }
+            },
+        )
+    }
+
     pub fn remove_worktree(&mut self, path: PathBuf, force: bool) -> oneshot::Receiver<Result<()>> {
         let id = self.id;
         let repository_anchor_path: Arc<Path> = self.linked_worktree_anchor_path().into();

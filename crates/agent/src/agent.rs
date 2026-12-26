@@ -2403,6 +2403,9 @@ impl NativeAgent {
         let Some(session) = self.sessions.remove(session_id) else {
             return;
         };
+        // Per-request checkpoints are keyed by session id; drop them with the
+        // session so the registry does not retain released threads forever.
+        kizra_fork::checkpoints::clear_session(cx, &session_id.0);
         let project_id = session.project_id;
         session.save_worker.detach_and_log_err(cx);
 
@@ -4083,6 +4086,30 @@ impl acp_thread::AgentSessionTruncate for NativeAgentSessionTruncate {
             cancellation.await?;
             let usage = thread.update(cx, |thread, cx| {
                 thread.truncate(client_user_message_id, cx)?;
+                anyhow::Ok(thread.latest_token_usage())
+            })?;
+            acp_thread
+                .update(cx, |thread, cx| thread.update_token_usage(usage, cx))
+                .log_err();
+            Ok(())
+        })
+    }
+
+    fn run_truncate_after(
+        &self,
+        client_user_message_id: acp_thread::ClientUserMessageId,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        let cancellation = match self.acp_thread.update(cx, |thread, cx| thread.cancel(cx)) {
+            Ok(cancellation) => cancellation,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        let thread = self.thread.clone();
+        let acp_thread = self.acp_thread.clone();
+        cx.spawn(async move |cx| {
+            cancellation.await?;
+            let usage = thread.update(cx, |thread, cx| {
+                thread.truncate_after(client_user_message_id, cx)?;
                 anyhow::Ok(thread.latest_token_usage())
             })?;
             acp_thread

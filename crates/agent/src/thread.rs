@@ -2717,6 +2717,29 @@ impl Thread {
         Ok(())
     }
 
+    /// Like [`Self::truncate`], but keeps the user message itself and removes
+    /// only the messages after it. Used by per-request checkpoint restore,
+    /// which rolls the conversation back to just after that prompt.
+    pub fn truncate_after(
+        &mut self,
+        client_user_message_id: ClientUserMessageId,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.cancel(cx).detach();
+        self.advance_prompt_id();
+        self.pending_message.take();
+        let Some(position) = self.messages.iter().position(|msg| {
+            matches!(&**msg, Message::User(UserMessage { id, .. }) if id == &client_user_message_id)
+        }) else {
+            return Err(anyhow!("Message not found"));
+        };
+
+        self.remove_messages_from(position + 1);
+        self.clear_summary();
+        cx.notify();
+        Ok(())
+    }
+
     fn remove_messages_from(&mut self, ix: usize) {
         let ix = ix.min(self.messages.len());
         for message in self.messages.drain(ix..) {
@@ -3115,13 +3138,126 @@ impl Thread {
         let message_ix = self.messages.len().saturating_sub(1);
         self.clear_summary();
         let tools = self.enabled_tools(cx);
+        let user_message_id = self.last_user_message_id();
+        // Per-request checkpoint (fork seam): snapshot every repository
+        // before this turn executes, for every native (non-subagent) turn
+        // when no snapshot exists yet for this message. Unconditional (no
+        // profile/tool gating): enabled tools are recomputed per request
+        // and a read-only-looking turn can still gain mutating tools
+        // mid-turn, so correctness wins over the per-turn git cost; the
+        // fork toggle is the opt-out. A resume/retry of the same message
+        // must not overwrite the pre-turn state with the state left by the
+        // first attempt. Subagent turns skip the snapshot entirely: their
+        // edits are covered by the parent turn's checkpoint and they have
+        // no restore affordance of their own.
+        let checkpoint_key = user_message_id.as_ref().and_then(|message_id| {
+            let session_id = self.id.0.to_string();
+            let message_id = message_id.message_id().0.to_string();
+            if kizra_fork::checkpoints::enabled(cx)
+                && !self.is_subagent()
+                && kizra_fork::checkpoints::checkpoint_for(cx, &session_id, &message_id).is_none()
+            {
+                Some((session_id, message_id))
+            } else {
+                None
+            }
+        });
+        let checkpoint_project = self.project.clone();
         let (cancellation_tx, mut cancellation_rx) = watch::channel(false);
         let task = cx.spawn({
             let prompt_id = self.prompt_id.clone();
-            let user_message_id = self.last_user_message_id();
             let event_stream = event_stream.clone();
             async move |this, cx| {
                 log::debug!("Starting agent turn execution");
+
+                // Awaited here, inside the turn task before
+                // `run_turn_internal`, so no tool call can edit a file
+                // before the snapshot commits exist. All-or-nothing: if any
+                // repository fails to snapshot, nothing is recorded (a
+                // partial pre-turn state would restore files inconsistently
+                // across repositories). Failures are logged and non-fatal:
+                // the message simply gets no restore button.
+                if let Some((session_id, message_id)) = &checkpoint_key
+                    && !*cancellation_rx.borrow()
+                {
+                    let repositories = this.update(cx, |this, cx| {
+                        checkpoint_project
+                            .read(cx)
+                            .git_store()
+                            .read(cx)
+                            .repositories()
+                            .iter()
+                            .map(|(repository_id, repository)| {
+                                let workdir = repository
+                                    .read(cx)
+                                    .snapshot()
+                                    .work_directory_abs_path
+                                    .to_string_lossy()
+                                    .into_owned();
+                                (repository_id.0, workdir, repository.clone())
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                    let mut repo_checkpoints = Vec::new();
+                    let mut snapshot_failed = false;
+                    match repositories {
+                        Ok(repositories) => {
+                            for (repository_id, workdir, repository) in repositories {
+                                if *cancellation_rx.borrow() {
+                                    snapshot_failed = true;
+                                    break;
+                                }
+                                let checkpoint_rx = repository.update(cx, |repository, _cx| {
+                                    repository.create_archive_checkpoint()
+                                });
+                                match checkpoint_rx.await {
+                                    Ok(Ok((staged_sha, unstaged_sha))) => {
+                                        repo_checkpoints.push(
+                                            kizra_fork::checkpoints::RepoCheckpoint {
+                                                repository_id,
+                                                workdir,
+                                                staged_sha,
+                                                unstaged_sha,
+                                            },
+                                        );
+                                    }
+                                    Ok(Err(error)) => {
+                                        log::warn!(
+                                            "kizra-fork: checkpoint for repository {repository_id} failed: {error:#}; recording no checkpoint for this turn"
+                                        );
+                                        snapshot_failed = true;
+                                        break;
+                                    }
+                                    Err(_error) => {
+                                        log::warn!(
+                                            "kizra-fork: checkpoint for repository {repository_id} was canceled; recording no checkpoint for this turn"
+                                        );
+                                        snapshot_failed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            log::warn!("kizra-fork: could not list repositories for checkpoint: {error:#}");
+                            snapshot_failed = true;
+                        }
+                    }
+                    // `record` rechecks the toggle and no-ops while disabled.
+                    if !snapshot_failed
+                        && !repo_checkpoints.is_empty()
+                        && !*cancellation_rx.borrow()
+                    {
+                        cx.update(|cx| {
+                            kizra_fork::checkpoints::record(
+                                cx,
+                                session_id,
+                                message_id,
+                                repo_checkpoints,
+                            )
+                        });
+                    }
+                }
 
                 let turn_result = Self::run_turn_internal(
                     &this,

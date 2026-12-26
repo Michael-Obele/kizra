@@ -7,6 +7,7 @@
 pub mod about;
 pub mod chat_participants;
 pub mod chat_sticky;
+pub mod checkpoints;
 pub mod config;
 pub mod copilotignore;
 pub mod custom_agents;
@@ -39,6 +40,7 @@ pub fn init(cx: &mut App) {
     vscode::init(cx);
     new_thread_button::init(cx);
     chat_sticky::init(cx);
+    checkpoints::init(cx);
     chat_participants::init(cx);
     slash_prompts::init(cx);
     prompt_files::init(cx);

@@ -388,6 +388,16 @@ impl dyn AgentConnection {
 
 pub trait AgentSessionTruncate {
     fn run(&self, client_user_message_id: ClientUserMessageId, cx: &mut App) -> Task<Result<()>>;
+
+    /// Truncates only the messages after `client_user_message_id`, keeping
+    /// that user message. Defaults to unsupported; connections opt in.
+    fn run_truncate_after(
+        &self,
+        _client_user_message_id: ClientUserMessageId,
+        _cx: &mut App,
+    ) -> Task<Result<()>> {
+        Task::ready(Err(anyhow::anyhow!("truncate after not supported")))
+    }
 }
 
 pub trait AgentSessionClientUserMessageIds {

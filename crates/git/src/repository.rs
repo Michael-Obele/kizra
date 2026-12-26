@@ -1091,6 +1091,24 @@ pub trait GitRepository: Send + Sync {
         unstaged_sha: String,
     ) -> BoxFuture<'_, Result<()>>;
 
+    /// Lists repo-relative paths that exist in the working tree now (tracked
+    /// in the index or untracked, excluding ignored files) but are absent
+    /// from `unstaged_sha`'s tree — i.e. files created since that checkpoint.
+    /// `read-tree --reset -u` cannot remove these, so checkpoint restore
+    /// deletes them explicitly. Backends without a real working tree fail
+    /// closed instead of reporting "nothing created".
+    fn checkpoint_created_files(
+        &self,
+        _unstaged_sha: String,
+    ) -> BoxFuture<'_, Result<Vec<String>>> {
+        async {
+            Err(anyhow::anyhow!(
+                "checkpoint_created_files is not supported by this git backend"
+            ))
+        }
+        .boxed()
+    }
+
     fn load_commit_template(&self) -> BoxFuture<'_, Result<Option<GitCommitTemplate>>>;
 
     fn default_branch(
@@ -3227,6 +3245,41 @@ impl GitRepository for RealGitRepository {
                     .context("failed to restore index from staged commit")?;
 
                 Ok(())
+            })
+            .boxed()
+    }
+
+    fn checkpoint_created_files(
+        &self,
+        unstaged_sha: String,
+    ) -> BoxFuture<'_, Result<Vec<String>>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                let git = git?;
+                // -z keeps paths with spaces or newlines unquoted and splits
+                // cleanly on NUL.
+                let snapshot = git
+                    .run_raw(&["ls-tree", "-r", "-z", "--name-only", &unstaged_sha])
+                    .await
+                    .context("failed to list checkpoint tree")?;
+                let current = git
+                    .run_raw(&[
+                        "ls-files",
+                        "-z",
+                        "--cached",
+                        "--others",
+                        "--exclude-standard",
+                    ])
+                    .await
+                    .context("failed to list working tree files")?;
+                let snapshot_paths: std::collections::HashSet<&str> =
+                    snapshot.split('\0').filter(|path| !path.is_empty()).collect();
+                Ok(current
+                    .split('\0')
+                    .filter(|path| !path.is_empty() && !snapshot_paths.contains(path))
+                    .map(str::to_string)
+                    .collect())
             })
             .boxed()
     }

@@ -8339,6 +8339,58 @@ impl AcpThread {
         })
     }
 
+    /// Removes every entry after the user message at `client_id`, keeping
+    /// that message, and truncates the backing thread the same way. Mirrors
+    /// [`Self::rewind`]'s action-log handling: edits from the removed
+    /// entries are rejected via the telemetry captured here, before the
+    /// entries are dropped.
+    pub fn truncate_after_user_message(
+        &mut self,
+        client_id: ClientUserMessageId,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let Some(truncate) = self.connection.truncate(self.session_id(), cx) else {
+            return Task::ready(Err(anyhow!("not supported")));
+        };
+
+        self.flush_streaming_text(cx);
+        let telemetry = ActionLogTelemetry::from(&*self);
+        cx.spawn(async move |this, cx| {
+            cx.update(|cx| truncate.run_truncate_after(client_id.clone(), cx))
+                .await?;
+            this.update(cx, |this, cx| {
+                this.flush_streaming_text(cx);
+                if let Some((ix, _)) = this.user_message_mut(&client_id) {
+                    let keep_ix = ix + 1;
+                    let terminals_to_remove: Vec<acp_v2::TerminalId> = this.entries[keep_ix..]
+                        .iter()
+                        .flat_map(|entry| entry.terminals())
+                        .filter_map(|terminal| terminal.read(cx).id().clone().into())
+                        .collect();
+
+                    let range = keep_ix..this.entries.len();
+                    this.truncate_entries(keep_ix, cx);
+                    if !range.is_empty() {
+                        cx.emit(AcpThreadEvent::EntriesRemoved(range));
+                    }
+
+                    for terminal_id in terminals_to_remove {
+                        if let Some(terminal) = this.terminals.remove(&terminal_id) {
+                            terminal.update(cx, |terminal, cx| {
+                                terminal.kill(cx);
+                            });
+                        }
+                    }
+                }
+                this.action_log().update(cx, |action_log, cx| {
+                    action_log.reject_all_edits(Some(telemetry), cx)
+                })
+            })?
+            .await;
+            Ok(())
+        })
+    }
+
     fn last_user_message(&mut self) -> Option<(usize, &mut UserMessage)> {
         self.entries
             .iter_mut()
