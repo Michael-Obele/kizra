@@ -548,7 +548,7 @@ impl MarkdownPreviewView {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<Self> {
-        let preview_settings = MarkdownPreviewSettings::get_global(cx);
+        let preview_settings = *MarkdownPreviewSettings::get_global(cx);
         cx.new(|cx| {
             let markdown = cx.new(|cx| {
                 Markdown::new_with_options(
@@ -1163,7 +1163,7 @@ impl MarkdownPreviewView {
     fn remote_images_allowed_with(
         &self,
         containing_worktree: Option<&ContainingWorktree>,
-        cx: &App,
+        cx: &mut App,
     ) -> bool {
         let Some(workspace) = self.workspace.upgrade() else {
             return remote_images_allowed_for(false, None, false);
@@ -1413,7 +1413,7 @@ impl MarkdownPreviewView {
         // after the frame that applied the scroll, via the offset-based
         // first-visible helper (same as the wheel path).
         let view_handle = cx.weak_entity();
-        window.on_next_frame(move |window, cx| {
+        window.on_next_frame(move |window, _cx| {
             let view_handle = view_handle.clone();
             window.on_next_frame(move |window, cx| {
                 view_handle
