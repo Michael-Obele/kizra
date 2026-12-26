@@ -6,8 +6,8 @@
 
 use editor::Editor;
 use gpui::{
-    App, Context, DismissEvent, EventEmitter, FocusHandle, Focusable, ScrollHandle, WeakEntity,
-    Window, div, prelude::*, px,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, ScrollHandle,
+    WeakEntity, Window, div, prelude::*, px,
 };
 use kizra_fork::extensions::{
     OpenVsxExtension, install_openvsx_extension_with, search_openvsx_with_client,
