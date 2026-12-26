@@ -149,7 +149,7 @@ const VSCODE_EXTENSION_OPTIONS: &[SettingsOption] = &[
 ];
 
 macro_rules! binary_option_fns {
-    ($current:ident, $set:ident, $module:path) => {
+    ($current:ident, $set:ident, $module:ident) => {
         fn $current(cx: &App) -> &'static str {
             if $module::enabled(cx) { "on" } else { "off" }
         }
