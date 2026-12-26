@@ -14,6 +14,8 @@ use project::{InlayId, Location, LocationLink, Project, ProjectPath, ResolvedPat
 use regex::Regex;
 use settings::{OpenResultsIn, Settings};
 use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
     ops::Range,
     str::FromStr as _,
     sync::{Arc, LazyLock},
@@ -21,7 +23,9 @@ use std::{
 use text::OffsetRangeExt;
 use theme::ActiveTheme as _;
 use util::{
-    ResultExt, TryFutureExt as _, markdown::source_position_from_fragment, paths::PathWithPosition,
+    ResultExt, TryFutureExt as _,
+    markdown::{generate_heading_slug, source_position_from_fragment},
+    paths::PathWithPosition,
 };
 use workspace::pane::NavigationEntry;
 
@@ -250,10 +254,22 @@ impl Editor {
                         || state.task.as_ref().is_some_and(|task| !task.is_ready())))
         });
         let mut links = cached.map(|state| state.links).unwrap_or_default();
+        let Some((buffer, anchor)) = self.buffer.read(cx).text_anchor_for_position(position, cx)
+        else {
+            return;
+        };
         if refresh || !self.lsp_data_enabled() {
             links.retain(|link| {
                 matches!(link, HoverLink::Url(_) | HoverLink::File(_))
                     || (self.lsp_data_enabled() && matches!(link, HoverLink::LspLocation(..)))
+                    // Local Text links (e.g. markdown reference definitions
+                    // in this buffer) do not depend on LSP data, so a
+                    // refresh must not drop them before they can be
+                    // re-queried; `exclude_link_to_position` below still
+                    // filters links that point back at the click position,
+                    // and navigation dedupes ranges if LSP definitions
+                    // return the same target.
+                    || matches!(link, HoverLink::Text(text_link) if text_link.target.buffer == buffer)
             });
         }
         if refresh && point.as_valid().is_some() {
@@ -268,10 +284,6 @@ impl Editor {
             );
         }
         self.select(SelectPhase::End, window, cx);
-        let Some((buffer, anchor)) = self.buffer.read(cx).text_anchor_for_position(position, cx)
-        else {
-            return;
-        };
         links.retain(|link| match link {
             HoverLink::Text(link) => exclude_link_to_position(&buffer, &anchor, link, cx),
             // A file link resolving to the buffer we are already in is not a navigation:
@@ -577,6 +589,7 @@ pub fn show_link_definition(
                 TriggerPoint::Text(_) => {
                     let mut links = Vec::new();
                     let mut symbol_range = None;
+                    let mut pending_local_link = None;
 
                     // LSP-provided document link wins over heuristic URL/file
                     // detection at the same position: the server tells us the
@@ -595,6 +608,13 @@ pub fn show_link_definition(
                             symbol_range = Some(RangeInEditor::Text(range));
                         }
                         links.push(HoverLink::Url(url));
+                    } else if let Some((local_range, local_link)) =
+                        find_markdown_local_link(&buffer, project.clone(), anchor, cx).await
+                    {
+                        // Held back until LSP definitions are checked below:
+                        // an LSP link overlapping this range wins over the
+                        // local markdown link.
+                        pending_local_link = Some((local_range, local_link));
                     } else if let Some((filename_range, file_target)) =
                         find_file(&buffer, project.clone(), anchor, cx).await
                     {
@@ -633,6 +653,13 @@ pub fn show_link_definition(
                             }
                             links.extend(definition_result.into_iter().map(HoverLink::Text));
                         }
+                    }
+
+                    if links.is_empty()
+                        && let Some((local_range, local_link)) = pending_local_link
+                    {
+                        symbol_range = Some(RangeInEditor::Text(local_range));
+                        links.push(local_link);
                     }
 
                     if links.is_empty() {
@@ -1197,6 +1224,693 @@ fn surrounding_filename(
     Some((range, filename))
 }
 
+/// A markdown link found by the local scanner in [`markdown_reference_links`]:
+/// either a reference usage whose definition lives in the same buffer
+/// (`target_range` is the definition span, from the opening `[` through the
+/// destination), or an inline link with its destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkdownLocalLink {
+    pub usage_range: Range<usize>,
+    pub target_range: Option<Range<usize>>,
+    pub inline_destination: Option<String>,
+}
+
+/// CommonMark label matching: case-folded, with internal whitespace runs
+/// collapsed to a single space.
+fn normalize_markdown_label(label: &str) -> String {
+    label
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn markdown_fence_run(line: &str) -> Option<(char, usize, usize)> {
+    let bytes = line.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() && bytes[index] == b' ' && index < 3 {
+        index += 1;
+    }
+    let fence_byte = *bytes.get(index)?;
+    if fence_byte != b'`' && fence_byte != b'~' {
+        return None;
+    }
+    let mut len = 0;
+    while index + len < bytes.len() && bytes[index + len] == fence_byte {
+        len += 1;
+    }
+    (len >= 3).then_some((fence_byte as char, len, index + len))
+}
+
+/// An opening fence. A backtick fence whose info string contains a backtick
+/// is not a fence at all (CommonMark); tilde fences have no such restriction.
+fn markdown_opening_fence(line: &str) -> Option<(char, usize)> {
+    let (fence_char, len, rest_start) = markdown_fence_run(line)?;
+    if fence_char == '`' && line[rest_start..].contains('`') {
+        return None;
+    }
+    Some((fence_char, len))
+}
+
+/// A closing fence: same character, at least as long as the opening run, and
+/// nothing but whitespace after the run. A fence line with an info string
+/// stays code content and does not close the block.
+fn markdown_is_closing_fence(line: &str, fence_char: char, fence_len: usize) -> bool {
+    let Some((found_char, found_len, rest_start)) = markdown_fence_run(line) else {
+        return false;
+    };
+    found_char == fence_char && found_len >= fence_len && line[rest_start..].trim().is_empty()
+}
+
+/// Returns `line` with HTML comment (`<!-- ... -->`) content blanked to
+/// spaces (byte lengths preserved so offsets still line up), tracking
+/// multi-line comment state in `in_comment`. Comment markers inside code
+/// spans are not special-cased.
+fn markdown_without_html_comments<'a>(line: &'a str, in_comment: &mut bool) -> Cow<'a, str> {
+    if !*in_comment && !line.contains("<!--") {
+        return Cow::Borrowed(line);
+    }
+    let bytes = line.as_bytes();
+    let mut masked = bytes.to_vec();
+    let mut index = 0;
+    while index < bytes.len() {
+        if *in_comment {
+            if bytes[index..].starts_with(b"-->") {
+                masked[index..index + 3].fill(b' ');
+                index += 3;
+                *in_comment = false;
+            } else {
+                masked[index] = b' ';
+                index += 1;
+            }
+        } else if bytes[index..].starts_with(b"<!--") {
+            masked[index..index + 4].fill(b' ');
+            index += 4;
+            *in_comment = true;
+        } else {
+            index += 1;
+        }
+    }
+    Cow::Owned(String::from_utf8_lossy(&masked).into_owned())
+}
+
+/// Whether `line` consists solely of a link title (`"…"`, `'…'`, or `(…)`),
+/// as may appear on the line following a link definition.
+fn markdown_is_title_only_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 2 {
+        return false;
+    }
+    let (open, close) = (bytes[0], bytes[bytes.len() - 1]);
+    let delimiters_match = matches!((open, close), (b'"', b'"') | (b'\'', b'\'') | (b'(', b')'));
+    delimiters_match && !trimmed[1..trimmed.len() - 1].contains(open as char)
+}
+
+fn markdown_link_definition(line: &str, line_start: usize) -> Option<(String, Range<usize>)> {
+    let bytes = line.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() && bytes[index] == b' ' && index < 3 {
+        index += 1;
+    }
+    if bytes.get(index) != Some(&b'[') {
+        return None;
+    }
+    let label_start = index + 1;
+    let mut cursor = label_start;
+    let label_end = loop {
+        match bytes.get(cursor) {
+            Some(b'\\') => cursor += 2,
+            Some(b']') => break cursor,
+            Some(b'[') | None => return None,
+            Some(_) => cursor += 1,
+        }
+    };
+    let label = &line[label_start..label_end];
+    if label.is_empty() || label.starts_with('^') {
+        return None;
+    }
+    if bytes.get(label_end + 1) != Some(&b':') {
+        return None;
+    }
+    let mut dest_start = label_end + 2;
+    while dest_start < bytes.len() && (bytes[dest_start] == b' ' || bytes[dest_start] == b'\t') {
+        dest_start += 1;
+    }
+    if dest_start >= bytes.len() {
+        // A destination on the next line is valid CommonMark but unsupported here.
+        return None;
+    }
+    let dest_end = if bytes[dest_start] == b'<' {
+        dest_start + 1 + line[dest_start + 1..].find('>')? + 1
+    } else {
+        let mut end = dest_start;
+        while end < bytes.len() && !bytes[end].is_ascii_whitespace() {
+            end += 1;
+        }
+        end
+    };
+    if dest_end == dest_start {
+        return None;
+    }
+    Some((
+        normalize_markdown_label(label),
+        line_start + index..line_start + dest_end,
+    ))
+}
+
+fn markdown_code_spans(line: &str) -> Vec<Range<usize>> {
+    let bytes = line.as_bytes();
+    let mut spans = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'`' {
+            index += 1;
+            continue;
+        }
+        let mut run_end = index;
+        while run_end < bytes.len() && bytes[run_end] == b'`' {
+            run_end += 1;
+        }
+        let run_len = run_end - index;
+        let mut cursor = run_end;
+        let mut close_end = None;
+        while cursor < bytes.len() {
+            if bytes[cursor] == b'`' {
+                let mut end = cursor;
+                while end < bytes.len() && bytes[end] == b'`' {
+                    end += 1;
+                }
+                if end - cursor == run_len {
+                    close_end = Some(end);
+                    break;
+                }
+                cursor = end;
+            } else {
+                cursor += 1;
+            }
+        }
+        match close_end {
+            Some(end) => {
+                spans.push(index..end);
+                index = end;
+            }
+            None => index = run_end,
+        }
+    }
+    spans
+}
+
+fn markdown_closing_bracket(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut cursor = open;
+    while cursor < bytes.len() {
+        match bytes[cursor] {
+            b'\\' => {
+                cursor += 2;
+                continue;
+            }
+            b'[' => depth += 1,
+            b']' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(cursor);
+                }
+            }
+            _ => {}
+        }
+        cursor += 1;
+    }
+    None
+}
+
+fn markdown_closing_paren(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut cursor = open;
+    let mut in_angle = false;
+    let mut quote: Option<u8> = None;
+    while cursor < bytes.len() {
+        match bytes[cursor] {
+            b'\\' => {
+                cursor += 2;
+                continue;
+            }
+            b'<' if !in_angle && quote.is_none() => in_angle = true,
+            b'>' if in_angle => in_angle = false,
+            // Parentheses inside a quoted title do not affect nesting, so
+            // the usage range is not truncated at the first `)` in a title.
+            quote_byte @ (b'"' | b'\'') if !in_angle => {
+                if quote == Some(quote_byte) {
+                    quote = None;
+                } else if quote.is_none() {
+                    quote = Some(quote_byte);
+                }
+            }
+            b'(' if !in_angle && quote.is_none() => depth += 1,
+            b')' if !in_angle && quote.is_none() => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(cursor);
+                }
+            }
+            _ => {}
+        }
+        cursor += 1;
+    }
+    None
+}
+
+fn markdown_inline_destination(content: &str) -> Option<String> {
+    let trimmed = content.trim();
+    if let Some(rest) = trimmed.strip_prefix('<') {
+        return rest
+            .find('>')
+            .map(|end| rest[..end].to_string())
+            .filter(|dest| !dest.is_empty());
+    }
+    trimmed
+        .split_whitespace()
+        .next()
+        .map(|dest| dest.to_string())
+}
+
+fn markdown_line_links(
+    line: &str,
+    line_start: usize,
+    definitions: &HashMap<String, Range<usize>>,
+) -> Vec<MarkdownLocalLink> {
+    let bytes = line.as_bytes();
+    let code_spans = markdown_code_spans(line);
+    let mut links = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            index += 2;
+            continue;
+        }
+        let usage_start = index;
+        let bracket_start = if bytes[index] == b'!' && bytes.get(index + 1) == Some(&b'[') {
+            index + 1
+        } else if bytes[index] == b'[' {
+            index
+        } else {
+            index += 1;
+            continue;
+        };
+        if code_spans.iter().any(|span| span.contains(&bracket_start)) {
+            index = bracket_start + 1;
+            continue;
+        }
+        let Some(close) = markdown_closing_bracket(bytes, bracket_start) else {
+            break;
+        };
+        let label_text = &line[bracket_start + 1..close];
+        if label_text.is_empty() || label_text.starts_with('^') {
+            index = close + 1;
+            continue;
+        }
+        match bytes.get(close + 1) {
+            Some(b'(') => {
+                let Some(paren_close) = markdown_closing_paren(bytes, close + 1) else {
+                    index = close + 1;
+                    continue;
+                };
+                if let Some(dest) = markdown_inline_destination(&line[close + 2..paren_close]) {
+                    links.push(MarkdownLocalLink {
+                        usage_range: line_start + usage_start..line_start + paren_close + 1,
+                        target_range: None,
+                        inline_destination: Some(dest),
+                    });
+                }
+                index = paren_close + 1;
+            }
+            Some(b'[') => {
+                let Some(label_close) = markdown_closing_bracket(bytes, close + 1) else {
+                    index = close + 1;
+                    continue;
+                };
+                let reference_label = if label_close == close + 2 {
+                    label_text
+                } else {
+                    &line[close + 2..label_close]
+                };
+                if let Some(target_range) =
+                    definitions.get(&normalize_markdown_label(reference_label))
+                {
+                    links.push(MarkdownLocalLink {
+                        usage_range: line_start + usage_start..line_start + label_close + 1,
+                        target_range: Some(target_range.clone()),
+                        inline_destination: None,
+                    });
+                }
+                index = label_close + 1;
+            }
+            _ => {
+                if let Some(target_range) = definitions.get(&normalize_markdown_label(label_text)) {
+                    links.push(MarkdownLocalLink {
+                        usage_range: line_start + usage_start..line_start + close + 1,
+                        target_range: Some(target_range.clone()),
+                        inline_destination: None,
+                    });
+                }
+                index = close + 1;
+            }
+        }
+    }
+    links
+}
+
+/// Line-based, regex-free scan for markdown reference usages and inline
+/// links. Definitions inside fenced code blocks are ignored (first
+/// definition of a label wins), as are usages inside fences, code spans,
+/// HTML comments, and definition title lines. Footnote definitions/usages
+/// (`[^1]`) are not links here.
+pub fn markdown_reference_links(text: &str) -> Vec<MarkdownLocalLink> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut line_starts: Vec<usize> = Vec::with_capacity(lines.len());
+    let mut offset = 0;
+    for line in &lines {
+        line_starts.push(offset);
+        offset += line.len();
+    }
+
+    let mut definitions: HashMap<String, Range<usize>> = HashMap::default();
+    let mut skipped_line_starts: HashSet<usize> = HashSet::default();
+    let mut visible_lines: Vec<Cow<'_, str>> = Vec::with_capacity(lines.len());
+    let mut fence: Option<(char, usize)> = None;
+    let mut in_comment = false;
+    for (index, line) in lines.iter().enumerate() {
+        let line_start = line_starts[index];
+        let trimmed_end = line.trim_end_matches(['\n', '\r']);
+        if let Some((fence_char, fence_len)) = fence {
+            if markdown_is_closing_fence(trimmed_end, fence_char, fence_len) {
+                fence = None;
+            }
+            skipped_line_starts.insert(line_start);
+            visible_lines.push(Cow::Borrowed(*line));
+            continue;
+        }
+        let visible = markdown_without_html_comments(line, &mut in_comment);
+        let trimmed = visible.trim_end_matches(['\n', '\r']);
+        if let Some(open_fence) = markdown_opening_fence(trimmed) {
+            fence = Some(open_fence);
+            skipped_line_starts.insert(line_start);
+        } else if let Some((label, target_range)) = markdown_link_definition(trimmed, line_start) {
+            definitions.entry(label).or_insert(target_range);
+            skipped_line_starts.insert(line_start);
+            // A title on the following line belongs to the definition and
+            // must not be scanned for usages.
+            if let Some(next_line) = lines.get(index + 1)
+                && markdown_is_title_only_line(next_line.trim_end_matches(['\n', '\r']))
+            {
+                skipped_line_starts.insert(line_starts[index + 1]);
+            }
+        }
+        visible_lines.push(visible);
+    }
+
+    let mut links = Vec::new();
+    for (index, line) in visible_lines.iter().enumerate() {
+        let line_start = line_starts[index];
+        if !skipped_line_starts.contains(&line_start) {
+            links.extend(markdown_line_links(line, line_start, &definitions));
+        }
+    }
+    links
+}
+
+fn percent_decode_markdown_dest(dest: &str) -> String {
+    // Mirrors `display_image_dest` in the markdown crate, without truncation.
+    let bytes = dest.as_bytes();
+    if !bytes.contains(&b'%') {
+        return dest.to_string();
+    }
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let Ok(byte) = u8::from_str_radix(
+                std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or_default(),
+                16,
+            )
+        {
+            decoded.push(byte);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// Byte index of the `:` in a URI scheme (`^[a-zA-Z][a-zA-Z0-9+.-]*:`), or
+/// `None`. Single-letter schemes are drive letters (`C:\…`), not URLs.
+fn markdown_destination_scheme(dest: &str) -> Option<usize> {
+    let mut chars = dest.char_indices();
+    match chars.next() {
+        Some((_, first)) if first.is_ascii_alphabetic() => {}
+        _ => return None,
+    }
+    for (index, ch) in chars {
+        if ch == ':' {
+            return (index > 1).then_some(index);
+        }
+        if !(ch.is_ascii_alphanumeric() || ch == '+' || ch == '-' || ch == '.') {
+            return None;
+        }
+    }
+    None
+}
+
+fn markdown_atx_heading_text(line: &str) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() && bytes[index] == b' ' && index < 3 {
+        index += 1;
+    }
+    let hashes_start = index;
+    while index < bytes.len() && bytes[index] == b'#' {
+        index += 1;
+    }
+    let level = index - hashes_start;
+    if level == 0 || level > 6 {
+        return None;
+    }
+    if index < bytes.len() && bytes[index] != b' ' && bytes[index] != b'\t' {
+        return None;
+    }
+    Some(line[index..].trim().trim_end_matches('#').trim_end())
+}
+
+fn markdown_is_setext_underline(line: &str) -> bool {
+    let trimmed = line.trim();
+    !trimmed.is_empty()
+        && (trimmed.bytes().all(|byte| byte == b'=') || trimmed.bytes().all(|byte| byte == b'-'))
+}
+
+/// Range of the heading line whose (deduplicated) slug equals `fragment`,
+/// mirroring the preview parser's slug assignment: first occurrence is the
+/// bare slug, later ones get `-1`, `-2`, … suffixes. Headings inside fenced
+/// code blocks and HTML comments are ignored.
+fn markdown_heading_range_for_slug(text: &str, fragment: &str) -> Option<Range<usize>> {
+    const MAX_DUPLICATE_HEADING_SLUGS: usize = 128;
+
+    let fragment = percent_decode_markdown_dest(fragment);
+    if fragment.is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut line_starts: Vec<usize> = Vec::with_capacity(lines.len());
+    let mut offset = 0;
+    for line in &lines {
+        line_starts.push(offset);
+        offset += line.len();
+    }
+
+    let mut slug_counts: HashMap<String, usize> = HashMap::default();
+    let mut taken_slugs: HashSet<String> = HashSet::default();
+    let mut fence: Option<(char, usize)> = None;
+    let mut in_comment = false;
+    for (index, raw_line) in lines.iter().enumerate() {
+        let line_start = line_starts[index];
+        let trimmed_end = raw_line.trim_end_matches(['\n', '\r']);
+        if let Some((fence_char, fence_len)) = fence {
+            if markdown_is_closing_fence(trimmed_end, fence_char, fence_len) {
+                fence = None;
+            }
+            continue;
+        }
+        let visible = markdown_without_html_comments(trimmed_end, &mut in_comment);
+        let line = visible.as_ref();
+        if let Some(open_fence) = markdown_opening_fence(line) {
+            fence = Some(open_fence);
+            continue;
+        }
+        let heading_text = if let Some(atx_text) = markdown_atx_heading_text(line) {
+            atx_text
+        } else if !line.trim().is_empty()
+            && lines
+                .get(index + 1)
+                .is_some_and(|next| markdown_is_setext_underline(next))
+        {
+            line.trim()
+        } else {
+            continue;
+        };
+        let base_slug = generate_heading_slug(heading_text);
+        let count = slug_counts.entry(base_slug.clone()).or_insert(0);
+        let mut slug = if *count == 0 {
+            base_slug.clone()
+        } else {
+            format!("{base_slug}-{count}")
+        };
+        *count += 1;
+        while taken_slugs.contains(&slug) {
+            let Some(count) = slug_counts.get_mut(&base_slug) else {
+                slug.clear();
+                break;
+            };
+            if *count >= MAX_DUPLICATE_HEADING_SLUGS {
+                slug.clear();
+                break;
+            }
+            slug = format!("{base_slug}-{count}");
+            *count += 1;
+        }
+        if slug == fragment {
+            return Some(line_start..line_start + line.len());
+        }
+        if !slug.is_empty() {
+            taken_slugs.insert(slug);
+        }
+    }
+    None
+}
+
+const MAX_MARKDOWN_LOCAL_LINK_SCAN_BYTES: usize = 2_000_000;
+const MARKDOWN_LOCAL_LINK_CACHE_CAPACITY: usize = 8;
+
+/// Full-buffer markdown link scans keyed by (buffer, version). Hovering is
+/// re-queried as the mouse moves, so without this every new position would
+/// rescan the whole buffer on the foreground thread.
+#[derive(Default)]
+struct MarkdownLocalLinkCache {
+    entries: parking_lot::Mutex<HashMap<(text::BufferId, clock::Global), Arc<[MarkdownLocalLink]>>>,
+}
+
+impl gpui::Global for MarkdownLocalLinkCache {}
+
+fn markdown_local_links_cached(
+    snapshot: &language::BufferSnapshot,
+    cx: &mut App,
+) -> Arc<[MarkdownLocalLink]> {
+    let key = (snapshot.remote_id(), snapshot.version().clone());
+    if let Some(cache) = cx.try_global::<MarkdownLocalLinkCache>()
+        && let Some(links) = cache.entries.lock().get(&key)
+    {
+        return links.clone();
+    } else if cx.try_global::<MarkdownLocalLinkCache>().is_none() {
+        cx.set_global(MarkdownLocalLinkCache::default());
+    }
+    let links: Arc<[MarkdownLocalLink]> = Arc::from(markdown_reference_links(&snapshot.text()));
+    let cache = cx.global::<MarkdownLocalLinkCache>();
+    let mut entries = cache.entries.lock();
+    if entries.len() >= MARKDOWN_LOCAL_LINK_CACHE_CAPACITY {
+        entries.clear();
+    }
+    entries.insert(key, links.clone());
+    links
+}
+
+pub(crate) async fn find_markdown_local_link(
+    buffer: &Entity<language::Buffer>,
+    project: Option<Entity<Project>>,
+    position: text::Anchor,
+    cx: &mut AsyncWindowContext,
+) -> Option<(Range<text::Anchor>, HoverLink)> {
+    let is_markdown = buffer.read_with(cx, |buffer, _| {
+        buffer
+            .language()
+            .is_some_and(|language| language.name() == "Markdown")
+    });
+    if !is_markdown {
+        return None;
+    }
+    let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+    let offset = position.to_offset(&snapshot);
+    if snapshot.len() > MAX_MARKDOWN_LOCAL_LINK_SCAN_BYTES {
+        return None;
+    }
+    let links = buffer.read_with(cx, |_, cx| markdown_local_links_cached(&snapshot, cx));
+    let link = links
+        .iter()
+        .find(|link| link.usage_range.start <= offset && offset <= link.usage_range.end)?
+        .clone();
+    let usage_range =
+        snapshot.anchor_before(link.usage_range.start)..snapshot.anchor_after(link.usage_range.end);
+    if let Some(target_range) = link.target_range {
+        let target_range =
+            snapshot.anchor_before(target_range.start)..snapshot.anchor_after(target_range.end);
+        return Some((
+            usage_range.clone(),
+            HoverLink::Text(LocationLink {
+                origin: Some(Location {
+                    buffer: buffer.clone(),
+                    range: usage_range,
+                }),
+                target: Location {
+                    buffer: buffer.clone(),
+                    range: target_range,
+                },
+            }),
+        ));
+    }
+    let destination = link.inline_destination?;
+    if let Some(fragment) = destination.strip_prefix('#') {
+        let heading_range = markdown_heading_range_for_slug(&snapshot.text(), fragment)?;
+        let target_range =
+            snapshot.anchor_before(heading_range.start)..snapshot.anchor_after(heading_range.end);
+        return Some((
+            usage_range.clone(),
+            HoverLink::Text(LocationLink {
+                origin: Some(Location {
+                    buffer: buffer.clone(),
+                    range: usage_range,
+                }),
+                target: Location {
+                    buffer: buffer.clone(),
+                    range: target_range,
+                },
+            }),
+        ));
+    }
+    if markdown_destination_scheme(&destination).is_some() {
+        return Some((usage_range, HoverLink::Url(destination)));
+    }
+    let project = project?;
+    let raw_path = destination.split('#').next()?;
+    if raw_path.is_empty() {
+        return None;
+    }
+    let path = percent_decode_markdown_dest(raw_path);
+    let resolved_path = project
+        .update(cx, |project, cx| {
+            project.resolve_path_in_buffer(&path, buffer, cx)
+        })
+        .await
+        .filter(|resolved_path| resolved_path.is_file())?;
+    Some((
+        usage_range,
+        HoverLink::File(ResolvedFileTarget {
+            resolved_path,
+            row: None,
+            column: None,
+        }),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1264,6 +1978,161 @@ mod tests {
             HoverLink::Url(url) => assert_eq!(url, target),
             other => panic!("expected Url variant, got {other:?}"),
         }
+    }
+
+    fn markdown_link_at<'a>(
+        links: &'a [MarkdownLocalLink],
+        text: &str,
+        needle: &str,
+    ) -> &'a MarkdownLocalLink {
+        let start = text.find(needle).expect("needle in text");
+        links
+            .iter()
+            .find(|link| link.usage_range.start == start)
+            .expect("link at needle")
+    }
+
+    #[test]
+    fn test_markdown_reference_links_full_collapsed_and_shortcut() {
+        let text = "See [the guide][guide], [guide][] and [guide].\n\n[guide]: docs/guide.md\n";
+        let links = markdown_reference_links(text);
+        assert_eq!(links.len(), 3);
+
+        let full = markdown_link_at(&links, text, "[the guide][guide]");
+        let def_start = text.find("[guide]:").unwrap();
+        let def_end = text.find("docs/guide.md").unwrap() + "docs/guide.md".len();
+        assert_eq!(full.target_range, Some(def_start..def_end));
+        assert_eq!(full.inline_destination, None);
+
+        let collapsed = markdown_link_at(&links, text, "[guide][]");
+        assert_eq!(collapsed.target_range, Some(def_start..def_end));
+
+        let shortcut = markdown_link_at(&links, text, "[guide].");
+        assert_eq!(
+            shortcut.usage_range.end - shortcut.usage_range.start,
+            "[guide]".len()
+        );
+        assert_eq!(shortcut.target_range, Some(def_start..def_end));
+    }
+
+    #[test]
+    fn test_markdown_reference_links_normalize_label_case_and_whitespace() {
+        let text = "[x][My  Label]\n\n[my label]: /a.md\n";
+        let links = markdown_reference_links(text);
+        assert_eq!(links.len(), 1);
+        assert!(links[0].target_range.is_some());
+    }
+
+    #[test]
+    fn test_markdown_reference_links_duplicate_definitions_first_wins() {
+        let text = "[guide]\n\n[guide]: first.md\n[guide]: second.md\n";
+        let links = markdown_reference_links(text);
+        assert_eq!(links.len(), 1);
+        let target = links[0].target_range.clone().unwrap();
+        assert_eq!(&text[target.clone()], "[guide]: first.md");
+    }
+
+    #[test]
+    fn test_markdown_reference_links_ignore_fenced_code() {
+        let text = "```\n[fenced]: /fenced.md\n[guide]\n```\n\n[guide]: /outside.md\n\n`[guide]` in code\n";
+        let links = markdown_reference_links(text);
+        assert!(links.is_empty(), "expected no links, got {links:?}");
+    }
+
+    #[test]
+    fn test_markdown_reference_links_inline_destinations() {
+        let text = "[relative](other.md) [web](https://example.com) [angle](<a b.md>) [titled](a.md \"Title\")\n";
+        let links = markdown_reference_links(text);
+        assert_eq!(links.len(), 4);
+        assert_eq!(
+            markdown_link_at(&links, text, "[relative](other.md)").inline_destination,
+            Some("other.md".to_string())
+        );
+        assert_eq!(
+            markdown_link_at(&links, text, "[web](https://example.com)").inline_destination,
+            Some("https://example.com".to_string())
+        );
+        assert_eq!(
+            markdown_link_at(&links, text, "[angle](<a b.md>)").inline_destination,
+            Some("a b.md".to_string())
+        );
+        assert_eq!(
+            markdown_link_at(&links, text, "[titled](a.md \"Title\")").inline_destination,
+            Some("a.md".to_string())
+        );
+    }
+
+    #[test]
+    fn test_markdown_reference_links_undefined_and_footnote_are_not_links() {
+        let text = "[missing][nope] and [^1] note.\n\n[^1]: footnote text\n";
+        let links = markdown_reference_links(text);
+        assert!(links.is_empty(), "expected no links, got {links:?}");
+    }
+
+    #[test]
+    fn test_markdown_reference_links_fence_info_string_rules() {
+        // A closing fence with an info string does not close the block, so
+        // the definition stays inside the (unclosed) code block.
+        let text = "```\n```rust\n[a]\n\n[a]: /x.md\n";
+        assert!(markdown_reference_links(text).is_empty());
+
+        // A backtick fence whose info string contains a backtick is not a
+        // fence at all, so the usage and definition are real.
+        let text = "```rust`\n[a][b]\n\n[b]: /b.md\n";
+        let links = markdown_reference_links(text);
+        assert_eq!(links.len(), 1);
+        assert!(links[0].target_range.is_some());
+    }
+
+    #[test]
+    fn test_markdown_reference_links_ignore_html_comments() {
+        let text = "[a]\n\n<!--\n[a]: /x.md\n-->\n\n[b]\n\n[b]: /b.md\n";
+        let links = markdown_reference_links(text);
+        assert_eq!(links.len(), 1);
+        assert_eq!(&text[links[0].usage_range.clone()], "[b]");
+    }
+
+    #[test]
+    fn test_markdown_reference_links_skip_next_line_title() {
+        let text = "[a]\n\n[a]: /a.md\n  \"[b][c]\"\n\n[c]: /c.md\n";
+        let links = markdown_reference_links(text);
+        assert_eq!(links.len(), 1);
+        assert_eq!(&text[links[0].usage_range.clone()], "[a]");
+    }
+
+    #[test]
+    fn test_markdown_reference_links_title_paren_range() {
+        let text = "[a](/x.md \"ti)tle\")\n";
+        let links = markdown_reference_links(text);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].usage_range.end, text.trim_end().len());
+        assert_eq!(links[0].inline_destination, Some("/x.md".to_string()));
+    }
+
+    #[test]
+    fn test_markdown_dest_scheme_and_percent_decode() {
+        assert!(markdown_destination_scheme("mailto:x@y.z").is_some());
+        assert!(markdown_destination_scheme("tel:+1").is_some());
+        assert!(markdown_destination_scheme("https:foo").is_some());
+        assert_eq!(markdown_destination_scheme("C:\\docs\\f.md"), None);
+        assert_eq!(markdown_destination_scheme("other.md"), None);
+        assert_eq!(markdown_destination_scheme("../sib.md"), None);
+        assert_eq!(
+            percent_decode_markdown_dest("a%20b%2Fc%zz"),
+            "a b/c%zz".to_string()
+        );
+    }
+
+    #[test]
+    fn test_markdown_heading_range_for_slug_dedupes() {
+        let text = "# Hello World\n\n## Dup\n\nsome text\n\n## Dup\n";
+        let first = markdown_heading_range_for_slug(text, "hello-world").unwrap();
+        assert_eq!(&text[first], "# Hello World");
+        let dup = markdown_heading_range_for_slug(text, "dup").unwrap();
+        assert_eq!(&text[dup], "## Dup");
+        let dup_second = markdown_heading_range_for_slug(text, "dup-1").unwrap();
+        assert!(dup_second.start > dup.start);
+        assert_eq!(markdown_heading_range_for_slug(text, "missing"), None);
     }
 
     #[gpui::test]

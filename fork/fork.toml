@@ -85,6 +85,7 @@ upstream = "zed-industries/zed"
 "crates/editor/src/actions.rs" = { owner = "md", max_lines = 2, reason = "InsertMarkdownToc action beside ToggleBlockQuote." }
 "crates/editor/src/element.rs" = { owner = "md", max_lines = 1, reason = "Register the InsertMarkdownToc action." }
 "crates/editor/src/markdown_actions.rs" = { owner = "md", max_lines = 642, reason = "InsertMarkdownToc action: heading collection (ATX/setext, front-matter/fence/indented-code aware, paragraph gathering, inline-formatting stripping with underscore-run pairing) and TOC line generation with preview-matching slug dedupe." }
+"crates/editor/src/hover_links.rs" = { owner = "md", max_lines = 874, reason = "Local markdown reference-link navigation in the editor: regex-free scanner for reference usages/definitions and inline links (fence/code-span/HTML-comment aware, CommonMark label normalization, first definition wins, version-keyed scan cache) feeding HoverLink::Text/HoverLink::File/HoverLink::Url when no LSP document link or definition overlaps, plus unit tests." }
 "crates/editor/src/editor_tests.rs" = { owner = "md", max_lines = 33, reason = "InsertMarkdownToc editor test." }
 "crates/language/src/buffer_tests.rs" = { owner = "md", max_lines = 30, reason = "Markdown outline test covering setext headings." }
 "crates/markdown/src/parser.rs" = { owner = "md", max_lines = 245, reason = "SoftBreak-to-HardBreak breaks mapping (pulldown 0.13 has no hardbreak option), linkify guard, opt-in front-matter stripping, and ENABLE_MATH with InlineMath/DisplayMath events." }
