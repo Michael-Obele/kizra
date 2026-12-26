@@ -349,8 +349,10 @@ fn resolve_redirect(current: &str, location: &str) -> Result<String> {
         }
         // Absolute-path redirect: same scheme+host as the current URL,
         // which is open-vsx.org by construction (validated before fetch).
-        let prefix_end = current
-            .find('/', "https://".len())
+        let scheme_len = "https://".len();
+        let prefix_end = current[scheme_len..]
+            .find('/')
+            .map(|index| index + scheme_len)
             .context("current URL has no path")?;
         format!("{}{location}", &current[..prefix_end])
     } else {
@@ -532,7 +534,7 @@ pub async fn install_openvsx_extension_with(
         .spawn(
             async move { install_vsix_bytes(bytes, &dest_parent, Some(expected), &limits).await },
         )
-        .await?
+        .await
 }
 
 /// Installs a local `.vsix` file under [`managed_root`], taking the
@@ -579,7 +581,7 @@ pub async fn install_local_vsix_with(
             }
             install_vsix_bytes(bytes, &dest_parent, None, &limits).await
         })
-        .await?
+        .await
 }
 
 /// Validates one zip entry name and returns the path relative to the
@@ -874,7 +876,7 @@ async fn extract_entries<R>(
     limits: &InstallLimits,
 ) -> Result<()>
 where
-    R: futures::AsyncRead + futures::AsyncSeek + Unpin,
+    R: futures::AsyncRead + futures::AsyncSeek + futures::AsyncBufRead + Unpin,
 {
     let mut total_bytes: u64 = 0;
     for (index, (entry, relative)) in entries.iter().zip(planned.iter()).enumerate() {
