@@ -1998,6 +1998,64 @@ impl RenderOnce for MarkdownLabel {
     }
 }
 
+/// Event indices in render order: every root block in document order, then
+/// footnote definitions ordered by first reference (unreferenced definitions
+/// last, in document order). Duplicate definitions after the first are
+/// dropped. Indices still refer to positions in the original event slice,
+/// so source-range lookups keyed by index keep working.
+fn deferred_footnote_event_order(events: &[(Range<usize>, MarkdownEvent)]) -> Vec<usize> {
+    let mut reference_ranks: HashMap<SharedString, usize> = HashMap::default();
+    for (index, (_, event)) in events.iter().enumerate() {
+        if let MarkdownEvent::FootnoteReference(label) = event {
+            reference_ranks.entry(label.clone()).or_insert(index);
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(events.len());
+    let mut definitions: Vec<(usize, SharedString, Vec<usize>)> = Vec::new();
+    let mut seen_definitions: HashSet<SharedString> = HashSet::default();
+    let mut index = 0;
+    while index < events.len() {
+        let segment_end = if matches!(events[index].1, MarkdownEvent::RootStart) {
+            events[index + 1..]
+                .iter()
+                .position(|(_, event)| matches!(event, MarkdownEvent::RootEnd(_)))
+                .map_or(events.len() - 1, |offset| index + 1 + offset)
+        } else {
+            index
+        };
+        let segment: Vec<usize> = (index..=segment_end).collect();
+        let definition_label =
+            segment
+                .iter()
+                .find_map(|&segment_index| match &events[segment_index].1 {
+                    MarkdownEvent::Start(MarkdownTag::FootnoteDefinition(label)) => {
+                        Some(label.clone())
+                    }
+                    _ => None,
+                });
+        match definition_label {
+            Some(label) if seen_definitions.insert(label.clone()) => {
+                definitions.push((index, label, segment));
+            }
+            Some(_) => {}
+            None => ordered.extend(segment),
+        }
+        index = segment_end + 1;
+    }
+
+    definitions.sort_by_key(|(definition_index, label, _)| {
+        (
+            reference_ranks.get(label).copied().unwrap_or(usize::MAX),
+            *definition_index,
+        )
+    });
+    for (_, _, segment) in definitions {
+        ordered.extend(segment);
+    }
+    ordered
+}
+
 pub struct MarkdownElement {
     markdown: Entity<Markdown>,
     style: MarkdownStyle,
@@ -2963,7 +3021,9 @@ impl Element for MarkdownElement {
         let mut handled_html_block = false;
         let mut rendered_mermaid_block = false;
         let mut rendered_metadata_block = false;
-        for (index, (range, event)) in parsed_markdown.events.iter().enumerate() {
+        let event_order = deferred_footnote_event_order(&parsed_markdown.events);
+        for index in event_order {
+            let (range, event) = &parsed_markdown.events[index];
             let event_index = MarkdownEventIndex(index);
             // Skip alt text for images that rendered
             if let Some(current_img_block_range) = &current_img_block_range
@@ -3726,11 +3786,42 @@ impl Element for MarkdownElement {
                 MarkdownEvent::TaskListMarker(_) => {
                     // handled inside the `MarkdownTag::Item` case
                 }
-                MarkdownEvent::FootnoteReference(label) => {
-                    builder.push_footnote_ref(label.clone(), range.clone());
-                    builder.push_text_style(self.style.link.clone());
-                    builder.push_text(&format!("[{label}]"), range.clone());
+                MarkdownEvent::InlineMath(content) => {
+                    let mut code_style = self.style.inline_code.clone();
+                    let chip_background = code_style.background_color.take();
+                    builder.push_text_style(code_style);
+                    builder.push_code_chip_text(content, range.clone(), chip_background);
                     builder.pop_text_style();
+                }
+                MarkdownEvent::DisplayMath(content) => {
+                    let mut math_div = div().text_center();
+                    math_div.style().refine(&self.style.code_block);
+                    builder.push_div(math_div, range, markdown_end);
+                    builder.push_text_style(TextStyleRefinement {
+                        text_align: Some(TextAlign::Center),
+                        ..self.style.code_block.text.clone()
+                    });
+                    builder.push_text(content, range.clone());
+                    builder.pop_text_style();
+                    builder.pop_div();
+                }
+                MarkdownEvent::FootnoteReference(label) => {
+                    if parsed_markdown.footnote_definitions.contains_key(label) {
+                        builder.push_footnote_ref(label.clone(), range.clone());
+                        // GPUI text runs have no baseline shift, so the
+                        // superscript is a reduced font size only.
+                        let reduced_font_size =
+                            builder.text_style().font_size.to_pixels(window.rem_size()) * 0.75;
+                        builder.push_text_style(TextStyleRefinement {
+                            color: self.style.link.color,
+                            font_size: Some(reduced_font_size.into()),
+                            ..Default::default()
+                        });
+                        builder.push_text(&format!("[{label}]"), range.clone());
+                        builder.pop_text_style();
+                    } else {
+                        builder.push_text(&format!("[^{label}]"), range.clone());
+                    }
                 }
             }
         }
@@ -5318,6 +5409,33 @@ struct RenderedFootnoteRef {
 }
 
 impl RenderedText {
+    /// Finds the line for a source index without assuming lines are in
+    /// source order (footnote definitions render after the body). Prefers
+    /// the first line containing the index, then the nearest preceding
+    /// line by source start, then the first line by source start.
+    fn line_for_source_index(&self, source_index: usize) -> Option<&Rc<RenderedLine>> {
+        let mut preceding: Option<(&Rc<RenderedLine>, usize)> = None;
+        let mut first_by_start: Option<(&Rc<RenderedLine>, usize)> = None;
+        for line in &self.lines {
+            let Some(first_mapping) = line.source_mappings.first() else {
+                continue;
+            };
+            let line_source_start = first_mapping.source_index;
+            if line_source_start <= source_index && source_index <= line.source_end {
+                return Some(line);
+            }
+            if line_source_start <= source_index
+                && preceding.is_none_or(|(_, start)| line_source_start > start)
+            {
+                preceding = Some((line, line_source_start));
+            }
+            if first_by_start.is_none_or(|(_, start)| line_source_start < start) {
+                first_by_start = Some((line, line_source_start));
+            }
+        }
+        preceding.or(first_by_start).map(|(line, _)| line)
+    }
+
     fn bounds_for_source_range(&self, range: Range<usize>) -> Vec<Bounds<Pixels>> {
         let mut all_bounds = Vec::new();
         for line in self.visible_lines() {
@@ -5326,7 +5444,7 @@ impl RenderedText {
             };
             let line_source_start = first_mapping.source_index;
             if range.end <= line_source_start {
-                break;
+                continue;
             }
             if range.start >= line.source_end {
                 continue;
@@ -5471,27 +5589,21 @@ impl RenderedText {
     }
 
     fn position_for_source_index(&self, source_index: usize) -> Option<(Point<Pixels>, Pixels)> {
-        for line in self.lines.iter() {
-            if source_index > line.source_end {
-                continue;
-            }
-            let line_source_start = line.source_mappings.first().unwrap().source_index;
-            let source_index = source_index.max(line_source_start);
-            let line_height = line.layout.line_height();
-            let rendered_index_within_line = line.rendered_index_for_source_index(source_index);
-            let position = line.layout.position_for_index(rendered_index_within_line)?;
-            return Some((position, line_height));
-        }
-        None
+        let line = self.line_for_source_index(source_index)?;
+        let line_source_start = line.source_mappings.first()?.source_index;
+        let source_index = source_index.max(line_source_start).min(line.source_end);
+        let line_height = line.layout.line_height();
+        let rendered_index_within_line = line.rendered_index_for_source_index(source_index);
+        let position = line.layout.position_for_index(rendered_index_within_line)?;
+        Some((position, line_height))
     }
 
     fn surrounding_word_range(&self, source_index: usize) -> Range<usize> {
-        for line in self.lines.iter() {
-            if source_index > line.source_end {
-                continue;
-            }
-
-            let line_rendered_start = line.source_mappings.first().unwrap().rendered_index;
+        if let Some(line) = self.line_for_source_index(source_index) {
+            let line_rendered_start = line
+                .source_mappings
+                .first()
+                .map_or(0, |mapping| mapping.rendered_index);
             let text = line.layout.text();
             let rendered_index_in_line = text.floor_char_boundary(
                 line.rendered_index_for_source_index(source_index) - line_rendered_start,
@@ -5534,11 +5646,7 @@ impl RenderedText {
     }
 
     fn surrounding_line_range(&self, source_index: usize) -> Range<usize> {
-        for line in self.lines.iter() {
-            if source_index > line.source_end {
-                continue;
-            }
-
+        if let Some(line) = self.line_for_source_index(source_index) {
             // A `RenderedLine` is a whole block, so its text can span several
             // lines, as in a code block or a paragraph with hard breaks. The
             // clicked line is therefore bounded by the nearest newline on each
@@ -5565,15 +5673,21 @@ impl RenderedText {
     }
 
     fn text_for_range(&self, range: Range<usize>) -> String {
-        let mut accumulator = String::new();
+        // Lines render in visual order, which is not always source order
+        // (footnote definitions render after the body), so collect the
+        // overlapping lines and join them in source order.
+        let mut segments: Vec<(usize, String)> = Vec::new();
 
         for line in self.visible_lines() {
             if range.start > line.source_end {
                 continue;
             }
-            let line_source_start = line.source_mappings.first().unwrap().source_index;
+            let Some(first_mapping) = line.source_mappings.first() else {
+                continue;
+            };
+            let line_source_start = first_mapping.source_index;
             if range.end < line_source_start {
-                break;
+                continue;
             }
 
             let text = line.layout.text();
@@ -5593,12 +5707,15 @@ impl RenderedText {
             let end = text.floor_char_boundary(end);
             let start = text.floor_char_boundary(start).min(end);
 
-            accumulator.push_str(&text[start..end]);
-            accumulator.push('\n');
+            segments.push((line_source_start, text[start..end].to_string()));
         }
-        // Remove trailing newline
-        accumulator.pop();
-        accumulator
+
+        segments.sort_by_key(|(line_source_start, _)| *line_source_start);
+        segments
+            .into_iter()
+            .map(|(_, segment)| segment)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     fn link_for_source_index(&self, source_index: usize) -> Option<&RenderedLink> {
@@ -6633,6 +6750,135 @@ mod tests {
                 ("two".to_string(), chip_background),
                 ("four".to_string(), chip_background)
             ]
+        );
+    }
+
+    #[test]
+    fn test_deferred_footnote_event_order() {
+        let definition_segment = |label: &str, root_index: usize| {
+            vec![
+                (0..0, MarkdownEvent::RootStart),
+                (
+                    0..0,
+                    MarkdownEvent::Start(MarkdownTag::FootnoteDefinition(label.into())),
+                ),
+                (0..0, MarkdownEvent::Start(MarkdownTag::Paragraph)),
+                (0..0, MarkdownEvent::Text),
+                (0..0, MarkdownEvent::End(MarkdownTagEnd::Paragraph)),
+                (0..0, MarkdownEvent::End(MarkdownTagEnd::FootnoteDefinition)),
+                (0..0, MarkdownEvent::RootEnd(root_index)),
+            ]
+        };
+        let mut events = vec![
+            (0..0, MarkdownEvent::RootStart),
+            (0..0, MarkdownEvent::Start(MarkdownTag::Paragraph)),
+            (0..0, MarkdownEvent::FootnoteReference("b".into())),
+            (0..0, MarkdownEvent::FootnoteReference("a".into())),
+            (0..0, MarkdownEvent::End(MarkdownTagEnd::Paragraph)),
+            (0..0, MarkdownEvent::RootEnd(0)),
+        ];
+        events.extend(definition_segment("a", 1));
+        events.extend(definition_segment("b", 2));
+        events.extend(definition_segment("b", 3));
+        events.extend([
+            (0..0, MarkdownEvent::RootStart),
+            (0..0, MarkdownEvent::Start(MarkdownTag::Paragraph)),
+            (0..0, MarkdownEvent::Text),
+            (0..0, MarkdownEvent::End(MarkdownTagEnd::Paragraph)),
+            (0..0, MarkdownEvent::RootEnd(4)),
+        ]);
+        events.extend(definition_segment("c", 5));
+
+        // Body blocks first, then definitions by first reference (b before
+        // a), the duplicate b dropped, unreferenced c last.
+        let expected: Vec<usize> = [0..6, 27..32, 13..20, 6..13, 32..39]
+            .into_iter()
+            .flat_map(|range| range)
+            .collect();
+        assert_eq!(deferred_footnote_event_order(&events), expected);
+    }
+
+    #[gpui::test]
+    fn test_math_renders_source_without_delimiters(cx: &mut TestAppContext) {
+        let rendered = render_markdown("Value $x^2$ here.\n\n$$y^2$$", cx);
+        let text = rendered
+            .visible_lines()
+            .map(|line| line.layout.wrapped_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("x^2"), "inline math source missing: {text:?}");
+        assert!(
+            text.contains("y^2"),
+            "display math source missing: {text:?}"
+        );
+        assert!(!text.contains('$'), "math delimiters rendered: {text:?}");
+    }
+
+    #[gpui::test]
+    fn test_footnote_definitions_render_after_body_in_reference_order(cx: &mut TestAppContext) {
+        let rendered = render_markdown(
+            "First[^b] then[^a] and[^missing].\n\n[^a]: Alpha note.\n\n[^b]: Beta note.",
+            cx,
+        );
+        let text = rendered
+            .visible_lines()
+            .map(|line| line.layout.wrapped_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("[^missing]"),
+            "undefined reference should render literally: {text:?}"
+        );
+        let body_position = text.find("First").expect("body text rendered");
+        let beta_position = text.find("Beta note").expect("beta definition rendered");
+        let alpha_position = text.find("Alpha note").expect("alpha definition rendered");
+        assert!(
+            body_position < beta_position && beta_position < alpha_position,
+            "definitions should follow the body in reference order: {text:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn test_rendered_text_helpers_follow_reordered_footnote_definitions(cx: &mut TestAppContext) {
+        // Definitions render after the body in reference order (b before a),
+        // so rendered lines are not in source order.
+        let source = "First[^b] then[^a].\n\n[^a]: Alpha note.\n\n[^b]: Beta note.";
+        let rendered = render_markdown(source, cx);
+        let alpha_start = source.find("Alpha").expect("alpha definition source");
+        let alpha_range = alpha_start..alpha_start + "Alpha note.".len();
+        let beta_start = source.find("Beta").expect("beta definition source");
+        let beta_range = beta_start..beta_start + "Beta note.".len();
+
+        assert_eq!(rendered.text_for_range(alpha_range.clone()), "Alpha note.");
+        assert_eq!(
+            rendered.text_for_range(alpha_start..beta_range.end),
+            "Alpha note.\nBeta note."
+        );
+        assert!(
+            !rendered
+                .bounds_for_source_range(alpha_range.clone())
+                .is_empty(),
+            "bounds for the alphabetically-first definition should be found"
+        );
+
+        let (alpha_position, _) = rendered
+            .position_for_source_index(alpha_start)
+            .expect("alpha definition position");
+        let (beta_position, _) = rendered
+            .position_for_source_index(beta_start)
+            .expect("beta definition position");
+        assert!(
+            alpha_position.y > beta_position.y,
+            "alpha definition renders below beta definition: {alpha_position:?} vs {beta_position:?}"
+        );
+
+        assert_eq!(
+            rendered.surrounding_word_range(alpha_start + 1),
+            alpha_start..alpha_start + "Alpha".len()
+        );
+        assert_eq!(
+            rendered.surrounding_line_range(alpha_start + 1),
+            alpha_range
         );
     }
 

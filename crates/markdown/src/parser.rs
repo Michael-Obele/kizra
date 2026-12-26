@@ -20,7 +20,8 @@ pub const PARSE_OPTIONS: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_OLD_FOOTNOTES)
     .union(Options::ENABLE_GFM)
     .union(Options::ENABLE_SUPERSCRIPT)
-    .union(Options::ENABLE_SUBSCRIPT);
+    .union(Options::ENABLE_SUBSCRIPT)
+    .union(Options::ENABLE_MATH);
 
 #[derive(Default)]
 struct ParseState {
@@ -165,6 +166,14 @@ fn build_heading_slugs(
                 }
                 heading_text.push_str(substituted);
             }
+            (MarkdownEvent::InlineMath(content) | MarkdownEvent::DisplayMath(content))
+                if inside_heading =>
+            {
+                if heading_source_start.is_none() {
+                    heading_source_start = Some(range.start);
+                }
+                heading_text.push_str(content);
+            }
             _ => {}
         }
     }
@@ -302,11 +311,9 @@ pub(crate) fn parse_markdown_with_extended_options(
     linkify: bool,
     strip_frontmatter: bool,
 ) -> ParsedMarkdownData {
-    let parse_options = if breaks {
-        PARSE_OPTIONS.union(Options::ENABLE_HARDBREAKS)
-    } else {
-        PARSE_OPTIONS
-    };
+    // pulldown-cmark 0.13 has no hard-breaks option (hard breaks are
+    // unconditional); `breaks` is applied when mapping SoftBreak below.
+    let parse_options = PARSE_OPTIONS;
     let mut state = ParseState::default();
     let mut language_names = HashSet::default();
     let mut language_paths = HashSet::default();
@@ -762,13 +769,32 @@ pub(crate) fn parse_markdown_with_extended_options(
                 range,
                 MarkdownEvent::FootnoteReference(SharedString::from(label.to_string())),
             ),
-            pulldown_cmark::Event::SoftBreak => state.push_event(range, MarkdownEvent::SoftBreak),
+            pulldown_cmark::Event::SoftBreak => state.push_event(
+                range,
+                if breaks {
+                    MarkdownEvent::HardBreak
+                } else {
+                    MarkdownEvent::SoftBreak
+                },
+            ),
             pulldown_cmark::Event::HardBreak => state.push_event(range, MarkdownEvent::HardBreak),
             pulldown_cmark::Event::Rule => state.push_event(range, MarkdownEvent::Rule),
             pulldown_cmark::Event::TaskListMarker(checked) => {
                 state.push_event(range, MarkdownEvent::TaskListMarker(checked))
             }
-            pulldown_cmark::Event::InlineMath(_) | pulldown_cmark::Event::DisplayMath(_) => {}
+            // Pulldown ranges include the $ delimiters but the content does
+            // not, so narrow the range to the content (as for code spans).
+            // Pulldown's whitespace open/close guards keep "$5 and $10" as
+            // text, but delimiter-adjacent currency like "$5-$10" still
+            // parses as math and renders as math source.
+            pulldown_cmark::Event::InlineMath(content) => state.push_event(
+                inner_math_range(&range, 1),
+                MarkdownEvent::InlineMath(SharedString::from(content.into_string())),
+            ),
+            pulldown_cmark::Event::DisplayMath(content) => state.push_event(
+                inner_math_range(&range, 2),
+                MarkdownEvent::DisplayMath(SharedString::from(content.into_string())),
+            ),
         }
     }
 
@@ -807,7 +833,14 @@ fn build_footnote_definitions(
             MarkdownEvent::End(MarkdownTagEnd::FootnoteDefinition) => {
                 current_label = None;
             }
-            MarkdownEvent::Text if current_label.is_some() => {
+            (MarkdownEvent::Text
+            | MarkdownEvent::Code
+            | MarkdownEvent::SubstitutedCode(_)
+            | MarkdownEvent::SubstitutedText(_)
+            | MarkdownEvent::InlineMath(_)
+            | MarkdownEvent::DisplayMath(_))
+                if current_label.is_some() =>
+            {
                 if let Some(label) = current_label.take() {
                     definitions.entry(label).or_insert(range.start);
                 }
@@ -817,6 +850,14 @@ fn build_footnote_definitions(
     }
 
     definitions
+}
+
+fn inner_math_range(range: &Range<usize>, delimiter_len: usize) -> Range<usize> {
+    if range.len() >= delimiter_len * 2 {
+        range.start + delimiter_len..range.end - delimiter_len
+    } else {
+        range.clone()
+    }
 }
 
 pub fn parse_links_only(text: &str, linkify: bool) -> Vec<(Range<usize>, MarkdownEvent)> {
@@ -898,6 +939,10 @@ pub enum MarkdownEvent {
     Rule,
     /// A task list marker, rendered as a checkbox in HTML. Contains a true when it is checked.
     TaskListMarker(bool),
+    /// Inline math (`$...$`); carries the TeX source without delimiters.
+    InlineMath(SharedString),
+    /// Display math (`$$...$$`); carries the TeX source without delimiters.
+    DisplayMath(SharedString),
     /// Start of a root-level block (a top-level structural element like a paragraph, heading, list, etc.).
     RootStart,
     /// End of a root-level block. Contains the root block index.
@@ -1089,9 +1134,8 @@ mod tests {
     use super::*;
 
     const CONDITIONAL_OPTIONS: Options = Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
-    const UNWANTED_OPTIONS: Options = Options::ENABLE_MATH
-        .union(Options::ENABLE_DEFINITION_LIST)
-        .union(Options::ENABLE_WIKILINKS);
+    const UNWANTED_OPTIONS: Options =
+        Options::ENABLE_DEFINITION_LIST.union(Options::ENABLE_WIKILINKS);
 
     #[test]
     fn all_options_considered() {
@@ -1875,6 +1919,50 @@ mod tests {
         );
         assert_eq!(parsed.footnote_definitions.len(), 1);
         assert_eq!(parsed.footnote_definitions.get("1").copied(), Some(52));
+    }
+
+    #[test]
+    fn test_inline_and_display_math() {
+        let parsed =
+            parse_markdown_with_options("Value $x^2$ here.\n\n$$y^2$$", false, false, false);
+        let math_events: Vec<&(Range<usize>, MarkdownEvent)> = parsed
+            .events
+            .iter()
+            .filter(|(_, event)| {
+                matches!(
+                    event,
+                    MarkdownEvent::InlineMath(_) | MarkdownEvent::DisplayMath(_)
+                )
+            })
+            .collect();
+        // Ranges cover only the inner content, not the $ delimiters.
+        assert_eq!(
+            math_events,
+            vec![
+                &(7..10, MarkdownEvent::InlineMath("x^2".into())),
+                &(21..24, MarkdownEvent::DisplayMath("y^2".into())),
+            ]
+        );
+
+        let empty = parse_markdown_with_options("$$$$", false, false, false);
+        assert!(
+            empty
+                .events
+                .contains(&(2..2, MarkdownEvent::DisplayMath("".into()))),
+            "empty display math should have an empty inner range: {:?}",
+            empty.events
+        );
+    }
+
+    #[test]
+    fn test_footnote_definition_with_math_only_content() {
+        let source = "Text[^a].\n\n[^a]: $x^2$";
+        let parsed = parse_markdown_with_options(source, false, false, false);
+        let expected = source.find("$x^2$").expect("math source present") + 1;
+        assert_eq!(
+            parsed.footnote_definitions.get("a").copied(),
+            Some(expected)
+        );
     }
 
     #[test]
