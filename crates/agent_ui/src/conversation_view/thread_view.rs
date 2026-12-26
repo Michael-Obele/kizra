@@ -3318,7 +3318,9 @@ impl ThreadView {
             // Recheck right before touching files: a turn that started after
             // the truncate (or one the truncate failed to cancel) must not
             // race the restore. Checkpoints are kept on this abort path.
-            if failure.is_none() && thread.read(cx).status() != ThreadStatus::Idle {
+            if failure.is_none()
+                && thread.read_with(cx, |thread, _| thread.status()) != ThreadStatus::Idle
+            {
                 failure = Some(
                     "Checkpoint restore aborted: a response is running; files were not restored and checkpoints were kept."
                         .to_string(),
