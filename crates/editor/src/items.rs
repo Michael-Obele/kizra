@@ -69,7 +69,8 @@ use workspace::{
     searchable::SearchOptions,
 };
 use zed_actions::preview::{
-    markdown::OpenPreview as OpenMarkdownPreview, svg::OpenPreview as OpenSvgPreview,
+    markdown::OpenPreview as OpenMarkdownPreview, markdown::ToggleOpenMarkdownFilesInPreview,
+    svg::OpenPreview as OpenSvgPreview,
 };
 
 pub const MAX_TAB_TITLE_LEN: usize = 24;
@@ -1233,6 +1234,21 @@ impl Item for Editor {
             actions.push((
                 "Open Markdown Preview".into(),
                 Box::new(OpenMarkdownPreview) as Box<dyn gpui::Action>,
+            ));
+            let opens_in_preview_by_default = cx
+                .try_global::<settings::SettingsStore>()
+                .map(|store| store.merged_settings())
+                .and_then(|merged_settings| merged_settings.markdown_preview.as_ref())
+                .and_then(|markdown_preview| markdown_preview.open_markdown_files_in_preview)
+                .unwrap_or(false);
+            let default_label = if opens_in_preview_by_default {
+                "Opening in Preview by Default (toggle off)"
+            } else {
+                "Open in Preview by Default"
+            };
+            actions.push((
+                default_label.into(),
+                Box::new(ToggleOpenMarkdownFilesInPreview) as Box<dyn gpui::Action>,
             ));
         }
 

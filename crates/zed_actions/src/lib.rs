@@ -909,6 +909,8 @@ pub mod preview {
                 OpenPreviewToTheSide,
                 /// Locks the preview to the current file.
                 TogglePreviewLock,
+                /// Toggles opening markdown files in the preview by default.
+                ToggleOpenMarkdownFilesInPreview,
             ]
         );
     }

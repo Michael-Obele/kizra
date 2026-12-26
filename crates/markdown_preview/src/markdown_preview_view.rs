@@ -58,7 +58,7 @@ use zed_actions::{DecreaseBufferFontSize, IncreaseBufferFontSize, ResetBufferFon
 use crate::markdown_preview_settings::MarkdownPreviewSettings;
 use crate::{
     CloseAndReturnToEditor, OpenFollowingPreview, OpenPreview, OpenPreviewToTheSide, ScrollDown,
-    ScrollDownByItem, TogglePreviewLock,
+    ScrollDownByItem, ToggleOpenMarkdownFilesInPreview, TogglePreviewLock,
 };
 use crate::{ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, ScrollUp, ScrollUpByItem};
 
@@ -68,6 +68,24 @@ fn reset_persisted_font_size(settings: &mut settings::SettingsContent) {
     if let Some(markdown_preview) = settings.markdown_preview.as_mut() {
         markdown_preview.font_size = None;
     }
+}
+
+fn open_in_preview_default_label(open_markdown_files_in_preview: bool) -> &'static str {
+    if open_markdown_files_in_preview {
+        "Opening in Preview by Default (toggle off)"
+    } else {
+        "Open in Preview by Default"
+    }
+}
+
+fn apply_toggle_open_markdown_files_in_preview(
+    settings: &mut settings::SettingsContent,
+    open_markdown_files_in_preview: bool,
+) {
+    settings
+        .markdown_preview
+        .get_or_insert_default()
+        .open_markdown_files_in_preview = Some(!open_markdown_files_in_preview);
 }
 
 pub struct MarkdownPreviewView {
@@ -329,6 +347,23 @@ impl MarkdownPreviewView {
                 preview.update(cx, |preview, cx| preview.toggle_lock(cx));
             }
         });
+
+        workspace.register_action(
+            move |workspace, _: &ToggleOpenMarkdownFilesInPreview, window, cx| {
+                if !is_markdown_item_for_default_toggle(workspace, window, cx) {
+                    return;
+                }
+                let fs = workspace.app_state().fs.clone();
+                update_settings_file(fs, cx, move |settings, cx| {
+                    let open_markdown_files_in_preview =
+                        MarkdownPreviewSettings::get_global(cx).open_markdown_files_in_preview;
+                    apply_toggle_open_markdown_files_in_preview(
+                        settings,
+                        open_markdown_files_in_preview,
+                    );
+                });
+            },
+        );
     }
 
     pub fn open_preview_in_pane(
@@ -1855,6 +1890,26 @@ fn find_preview_for_buffer(
         })
 }
 
+fn is_markdown_item_for_default_toggle(workspace: &Workspace, window: &Window, cx: &App) -> bool {
+    if let Some(item) = workspace.item_for_action(window, cx) {
+        if item.act_as::<MarkdownPreviewView>(cx).is_some() {
+            return true;
+        }
+        if let Some(editor) = item.act_as::<Editor>(cx) {
+            return MarkdownPreviewView::is_markdown_file(&editor, cx);
+        }
+    }
+    if workspace
+        .active_item_as::<MarkdownPreviewView>(cx)
+        .is_some()
+    {
+        return true;
+    }
+    workspace
+        .active_item_as::<Editor>(cx)
+        .is_some_and(|editor| MarkdownPreviewView::is_markdown_file(&editor, cx))
+}
+
 fn resolve_preview_for_toggle(
     workspace: &Workspace,
     window: &Window,
@@ -2242,16 +2297,23 @@ impl Item for MarkdownPreviewView {
     fn tab_extra_context_menu_actions(
         &self,
         _: &mut Window,
-        _: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Vec<(SharedString, Box<dyn Action>)> {
         let toggle_label = if self.mode == MarkdownPreviewMode::Locked {
             "Unlock Preview"
         } else {
             "Lock Preview"
         };
+        let default_label = open_in_preview_default_label(
+            MarkdownPreviewSettings::get_global(cx).open_markdown_files_in_preview,
+        );
         vec![
             ("Show Source".into(), Box::new(CloseAndReturnToEditor)),
             (toggle_label.into(), Box::new(TogglePreviewLock)),
+            (
+                default_label.into(),
+                Box::new(ToggleOpenMarkdownFilesInPreview),
+            ),
         ]
     }
 
@@ -2869,7 +2931,8 @@ mod tests {
     };
 
     use super::{
-        MarkdownPreviewMode, MarkdownPreviewView, is_blocked_preview_scheme, open_preview_url,
+        MarkdownPreviewMode, MarkdownPreviewView, apply_toggle_open_markdown_files_in_preview,
+        is_blocked_preview_scheme, open_in_preview_default_label, open_preview_url,
         remote_images_allowed_for, reset_persisted_font_size, should_move_editor_selection,
         toggled_mode,
     };
@@ -4323,7 +4386,14 @@ mod tests {
                 })
             })
             .unwrap();
-        assert_eq!(labels, ["Show Source", "Unlock Preview"]);
+        assert_eq!(
+            labels,
+            [
+                "Show Source",
+                "Unlock Preview",
+                "Open in Preview by Default"
+            ]
+        );
 
         multi_workspace
             .update(cx, |_, window, cx| {
@@ -4361,6 +4431,91 @@ mod tests {
         cx.update(|cx| {
             assert_eq!(preview.read(cx).mode, MarkdownPreviewMode::Locked);
             assert!(preview.read(cx).is_previewing(&first_buffer, cx));
+        });
+    }
+
+    #[gpui::test]
+    fn toggling_open_markdown_files_in_preview_preserves_unrelated_settings(cx: &mut App) {
+        let settings_store = settings::SettingsStore::test(cx);
+        cx.set_global(settings_store);
+
+        let updated = cx
+            .global::<settings::SettingsStore>()
+            .new_text_for_update(
+                r#"{"buffer_font_size":14,"markdown_preview":{"open_markdown_files_in_preview":false,"font_size":18}}"#
+                    .into(),
+                |settings| apply_toggle_open_markdown_files_in_preview(settings, false),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&updated).unwrap(),
+            json!({"buffer_font_size": 14, "markdown_preview": {"font_size": 18, "open_markdown_files_in_preview": true}})
+        );
+
+        let updated = cx
+            .global::<settings::SettingsStore>()
+            .new_text_for_update("{}".into(), |settings| {
+                apply_toggle_open_markdown_files_in_preview(settings, true)
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&updated).unwrap(),
+            json!({"markdown_preview": {"open_markdown_files_in_preview": false}})
+        );
+
+        assert_eq!(
+            open_in_preview_default_label(false),
+            "Open in Preview by Default"
+        );
+        assert_eq!(
+            open_in_preview_default_label(true),
+            "Opening in Preview by Default (toggle off)"
+        );
+    }
+
+    #[gpui::test]
+    async fn toggling_open_in_preview_default_from_editor_tab_menu_updates_setting(
+        cx: &mut TestAppContext,
+    ) {
+        use settings::Settings as _;
+
+        let (project, _workspace, multi_workspace) =
+            markdown_workspace(cx, json!({ "note.md": "# Note\n" }), false).await;
+        cx.update(|cx| set_auto_preview_enabled(cx, false));
+
+        open_project_file(cx, &project, &multi_workspace, "note.md", None, true).await;
+
+        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        click_tab_menu_target(cx, "TAB-0", MouseButton::Right, 1);
+        click_tab_menu_target(
+            cx,
+            "MENU_ITEM-Open in Preview by Default",
+            MouseButton::Left,
+            1,
+        );
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            assert!(
+                crate::markdown_preview_settings::MarkdownPreviewSettings::get_global(cx)
+                    .open_markdown_files_in_preview
+            );
+        });
+
+        click_tab_menu_target(cx, "TAB-0", MouseButton::Right, 1);
+        click_tab_menu_target(
+            cx,
+            "MENU_ITEM-Opening in Preview by Default (toggle off)",
+            MouseButton::Left,
+            1,
+        );
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            assert!(
+                !crate::markdown_preview_settings::MarkdownPreviewSettings::get_global(cx)
+                    .open_markdown_files_in_preview
+            );
         });
     }
 

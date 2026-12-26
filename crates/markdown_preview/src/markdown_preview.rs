@@ -4,7 +4,9 @@ use workspace::Workspace;
 pub mod markdown_preview_settings;
 pub mod markdown_preview_view;
 
-pub use zed_actions::preview::markdown::{OpenPreview, OpenPreviewToTheSide, TogglePreviewLock};
+pub use zed_actions::preview::markdown::{
+    OpenPreview, OpenPreviewToTheSide, ToggleOpenMarkdownFilesInPreview, TogglePreviewLock,
+};
 
 use crate::markdown_preview_view::MarkdownPreviewView;
 
