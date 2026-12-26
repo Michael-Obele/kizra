@@ -1,7 +1,22 @@
 ---
-status: in-progress
+status: implemented (see Status 2026-12-26)
 date: 2026-12-26
 ---
+
+## Status 2026-12-26
+
+Shipped on `main` (each forge-reviewed; compile evidence is the `mcp-nightly` CI run noted in the session ledger):
+
+- Copilot: chat sticky scroll, `/explain` `/fix` `/tests`, `.prompt.md` loader, `.copilotignore` (read_file + grep gates; terminal access documented as not blocked), skills dirs (`.github/skills`, `.copilot/skills`; global `~/.copilot/skills` excluded), VS Code session import as archived stubs (not resumable), custom agents (`.github/agents`, `.github/chatmodes`; model field ignored), `@workspace` / `@terminal`, per-request checkpoints (snapshot per turn, two-click restore). Commits `42971a71f4`, `f0dcfa9f45`.
+- Markdown: in-tab preview (`0669117243`), settings surface + two-way scroll sync, preview lock, set-default tab toggle, Setext outline, TOC insert, image fallback, math (lossless mono source, no TeX typesetting), footnote collection, reference-link navigation in the editor, trust-gated remote images, `markdown.styles` CSS subset. Commits `6480ecd3b4`..`33bdd40e91`.
+
+Parked with reasons (not silently dropped):
+
+- Built-in validation diagnostics (`markdown.validate.*`): no local diagnostics publisher exists in Zed (all diagnostics flow through `LspStore`); needs a ~450-600 line plumbing design across project/settings/fork. Evidence in session reports.
+- Voice input: provider choice (OS dictation vs API) is an owner decision; no default taken.
+- Copilot code review / PR summary and GitHub cloud coding agent: GitHub-API subsystem, wontfix-by-design for the fork (available via ACP external agents).
+- Rich WYSIWYG Markdown Editor and print/PDF export: out of scope (VS Code built-in has no print/export either).
+- Prompt-file `${selection}` / `${input:...}` variables: not expanded (body sent as-is; typed argument appended by existing skill execution).
 
 # Copilot + VS Code Markdown parity checklist for Kizra
 
