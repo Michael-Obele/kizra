@@ -8,11 +8,24 @@ use crate::{
     vscode, vscode_import,
 };
 
+/// One selectable option in a segmented settings row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettingsOption {
+    pub id: &'static str,
+    pub label: &'static str,
+    /// Display-only options (e.g. the derived permissions `Custom` state)
+    /// render disabled and non-clickable; programmatic `set_option` calls
+    /// for them keep their defined semantics.
+    pub disabled: bool,
+}
+
 pub struct SettingsRow {
     pub id: &'static str,
     pub title: &'static str,
     pub description: &'static str,
     pub enabled: bool,
+    pub options: &'static [SettingsOption],
+    pub selected: &'static str,
 }
 
 impl SettingsRow {
@@ -27,6 +40,203 @@ struct Feature {
     description: &'static str,
     is_enabled: fn(&App) -> bool,
     set_enabled: fn(bool, &mut App) -> bool,
+    options: &'static [SettingsOption],
+    current: fn(&App) -> &'static str,
+    set_option: fn(&str, &mut App) -> bool,
+}
+
+const OFF_ON_OPTIONS: &[SettingsOption] = &[
+    SettingsOption {
+        id: "off",
+        label: "Off",
+        disabled: false,
+    },
+    SettingsOption {
+        id: "on",
+        label: "On",
+        disabled: false,
+    },
+];
+
+const PERMISSION_OPTIONS: &[SettingsOption] = &[
+    SettingsOption {
+        id: "off",
+        label: "Off",
+        disabled: false,
+    },
+    SettingsOption {
+        id: "ask",
+        label: "Ask",
+        disabled: false,
+    },
+    SettingsOption {
+        id: "allow-all",
+        label: "Allow all",
+        disabled: false,
+    },
+    SettingsOption {
+        id: "autopilot",
+        label: "Autopilot",
+        disabled: false,
+    },
+    SettingsOption {
+        id: "custom",
+        label: "Custom",
+        disabled: true,
+    },
+];
+
+const MARKDOWN_PARITY_OPTIONS: &[SettingsOption] = &[
+    SettingsOption {
+        id: "off",
+        label: "Off",
+        disabled: false,
+    },
+    SettingsOption {
+        id: "vscode",
+        label: "VS Code",
+        disabled: false,
+    },
+];
+
+const MARKDOWN_CSS_OPTIONS: &[SettingsOption] = &[
+    SettingsOption {
+        id: "off",
+        label: "Off",
+        disabled: false,
+    },
+    SettingsOption {
+        id: "trusted",
+        label: "Trusted workspaces",
+        disabled: false,
+    },
+];
+
+const MARKDOWN_IN_TAB_OPTIONS: &[SettingsOption] = &[
+    SettingsOption {
+        id: "off",
+        label: "New tab",
+        disabled: false,
+    },
+    SettingsOption {
+        id: "replace",
+        label: "Replace clean tab",
+        disabled: false,
+    },
+    SettingsOption {
+        id: "side",
+        label: "Split pane",
+        disabled: false,
+    },
+];
+
+const VSCODE_EXTENSION_OPTIONS: &[SettingsOption] = &[
+    SettingsOption {
+        id: "off",
+        label: "Off",
+        disabled: false,
+    },
+    SettingsOption {
+        id: "local",
+        label: "Local only",
+        disabled: false,
+    },
+    SettingsOption {
+        id: "openvsx",
+        label: "Local + Open VSX",
+        disabled: false,
+    },
+];
+
+macro_rules! binary_option_fns {
+    ($current:ident, $set:ident, $module:path) => {
+        fn $current(cx: &App) -> &'static str {
+            if $module::enabled(cx) { "on" } else { "off" }
+        }
+        fn $set(option_id: &str, cx: &mut App) -> bool {
+            match option_id {
+                "on" => $module::set_enabled(true, cx),
+                "off" => $module::set_enabled(false, cx),
+                _ => false,
+            }
+        }
+    };
+}
+
+binary_option_fns!(new_thread_current, new_thread_set_option, new_thread_button);
+binary_option_fns!(chat_sticky_current, chat_sticky_set_option, chat_sticky);
+binary_option_fns!(slash_prompts_current, slash_prompts_set_option, slash_prompts);
+binary_option_fns!(prompt_files_current, prompt_files_set_option, prompt_files);
+binary_option_fns!(copilotignore_current, copilotignore_set_option, copilotignore);
+binary_option_fns!(skills_dirs_current, skills_dirs_set_option, skills_dirs);
+binary_option_fns!(vscode_import_current, vscode_import_set_option, vscode_import);
+binary_option_fns!(custom_agents_current, custom_agents_set_option, custom_agents);
+binary_option_fns!(
+    chat_participants_current,
+    chat_participants_set_option,
+    chat_participants
+);
+binary_option_fns!(checkpoints_current, checkpoints_set_option, checkpoints);
+
+fn permissions_current(cx: &App) -> &'static str {
+    permissions::option_id_for_preset(
+        permissions::presets_enabled(cx),
+        permissions::current_preset_for(cx),
+    )
+}
+
+fn permissions_set_option(option_id: &str, cx: &mut App) -> bool {
+    // Enabling must land before applying the preset: applying while disabled
+    // is a no-op by design.
+    match option_id {
+        "off" => permissions::set_enabled(false, cx),
+        // Custom means "presets on, user's own rules untouched": enable only.
+        "custom" => permissions::set_enabled(true, cx),
+        "ask" | "allow-all" | "autopilot" => {
+            if !permissions::set_enabled(true, cx) {
+                return false;
+            }
+            let Some(preset) = permissions::preset_for_option_id(option_id) else {
+                log::warn!("kizra-fork: unknown permission preset option: {option_id}");
+                return false;
+            };
+            permissions::apply_preset(preset, cx);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn markdown_parity_current(cx: &App) -> &'static str {
+    if markdown_preview::enabled(cx) {
+        "vscode"
+    } else {
+        "off"
+    }
+}
+
+fn markdown_parity_set_option(option_id: &str, cx: &mut App) -> bool {
+    match option_id {
+        "vscode" => markdown_preview::set_enabled(true, cx),
+        "off" => markdown_preview::set_enabled(false, cx),
+        _ => false,
+    }
+}
+
+fn markdown_css_current(cx: &App) -> &'static str {
+    if markdown_preview_css::enabled(cx) {
+        "trusted"
+    } else {
+        "off"
+    }
+}
+
+fn markdown_css_set_option(option_id: &str, cx: &mut App) -> bool {
+    match option_id {
+        "trusted" => markdown_preview_css::set_enabled(true, cx),
+        "off" => markdown_preview_css::set_enabled(false, cx),
+        _ => false,
+    }
 }
 
 const FEATURES: [Feature; 15] = [
@@ -36,6 +246,9 @@ const FEATURES: [Feature; 15] = [
         description: "One-click Ask, Allow All and Autopilot permission presets.",
         is_enabled: permissions::enabled,
         set_enabled: permissions::set_enabled,
+        options: PERMISSION_OPTIONS,
+        current: permissions_current,
+        set_option: permissions_set_option,
     },
     Feature {
         id: "markdown_preview_parity_enabled",
@@ -43,6 +256,9 @@ const FEATURES: [Feature; 15] = [
         description: "Uses VS Code 1.151.1 typography and preview spacing.",
         is_enabled: markdown_preview::enabled,
         set_enabled: markdown_preview::set_enabled,
+        options: MARKDOWN_PARITY_OPTIONS,
+        current: markdown_parity_current,
+        set_option: markdown_parity_set_option,
     },
     Feature {
         id: "markdown_custom_css_enabled",
@@ -50,13 +266,19 @@ const FEATURES: [Feature; 15] = [
         description: "Applies markdown.styles CSS from .vscode/settings.json in trusted workspaces.",
         is_enabled: markdown_preview_css::enabled,
         set_enabled: markdown_preview_css::set_enabled,
+        options: MARKDOWN_CSS_OPTIONS,
+        current: markdown_css_current,
+        set_option: markdown_css_set_option,
     },
     Feature {
         id: "markdown_in_tab_preview_enabled",
         title: "Markdown In-Tab Preview",
-        description: "Open Preview replaces the editor tab instead of opening a new tab; Show Source returns.",
+        description: "Open Preview replaces the clean editor tab, splits beside it, or opens a new tab; Show Source returns.",
         is_enabled: markdown_preview::in_tab_enabled,
         set_enabled: markdown_preview::set_in_tab_enabled,
+        options: MARKDOWN_IN_TAB_OPTIONS,
+        current: markdown_preview::in_tab_mode,
+        set_option: markdown_preview::set_in_tab_mode,
     },
     Feature {
         id: "vscode_extensions_enabled",
@@ -64,6 +286,9 @@ const FEATURES: [Feature; 15] = [
         description: "Run VS Code extensions with Node.js 22 or newer.",
         is_enabled: vscode::enabled,
         set_enabled: vscode::set_enabled,
+        options: VSCODE_EXTENSION_OPTIONS,
+        current: vscode::extension_source,
+        set_option: vscode::set_extension_source,
     },
     Feature {
         id: "new_thread_split_button_enabled",
@@ -71,6 +296,9 @@ const FEATURES: [Feature; 15] = [
         description: "Plus starts a new Kizra Agent thread; chevron opens the agent menu.",
         is_enabled: new_thread_button::enabled,
         set_enabled: new_thread_button::set_enabled,
+        options: OFF_ON_OPTIONS,
+        current: new_thread_current,
+        set_option: new_thread_set_option,
     },
     Feature {
         id: "chat_sticky_scroll_enabled",
@@ -78,6 +306,9 @@ const FEATURES: [Feature; 15] = [
         description: "Pins the current prompt at the top of the chat transcript while you scroll.",
         is_enabled: chat_sticky::enabled,
         set_enabled: chat_sticky::set_enabled,
+        options: OFF_ON_OPTIONS,
+        current: chat_sticky_current,
+        set_option: chat_sticky_set_option,
     },
     Feature {
         id: "chat_slash_prompts_enabled",
@@ -85,6 +316,9 @@ const FEATURES: [Feature; 15] = [
         description: "Adds /explain, /fix and /tests slash commands that expand into prompts.",
         is_enabled: slash_prompts::enabled,
         set_enabled: slash_prompts::set_enabled,
+        options: OFF_ON_OPTIONS,
+        current: slash_prompts_current,
+        set_option: slash_prompts_set_option,
     },
     Feature {
         id: "chat_prompt_files_enabled",
@@ -92,6 +326,9 @@ const FEATURES: [Feature; 15] = [
         description: "Loads .github/prompts/*.prompt.md files as slash commands in trusted workspaces.",
         is_enabled: prompt_files::enabled,
         set_enabled: prompt_files::set_enabled,
+        options: OFF_ON_OPTIONS,
+        current: prompt_files_current,
+        set_option: prompt_files_set_option,
     },
     Feature {
         id: "chat_copilotignore_enabled",
@@ -99,6 +336,9 @@ const FEATURES: [Feature; 15] = [
         description: "Respects .copilotignore in trusted workspaces: blocks agent reads of matching files (terminal access is not blocked).",
         is_enabled: copilotignore::enabled,
         set_enabled: copilotignore::set_enabled,
+        options: OFF_ON_OPTIONS,
+        current: copilotignore_current,
+        set_option: copilotignore_set_option,
     },
     Feature {
         id: "chat_skills_dirs_enabled",
@@ -106,6 +346,9 @@ const FEATURES: [Feature; 15] = [
         description: "Also loads skills from .github/skills and .copilot/skills in trusted workspaces.",
         is_enabled: skills_dirs::enabled,
         set_enabled: skills_dirs::set_enabled,
+        options: OFF_ON_OPTIONS,
+        current: skills_dirs_current,
+        set_option: skills_dirs_set_option,
     },
     Feature {
         id: "chat_vscode_import_enabled",
@@ -113,6 +356,9 @@ const FEATURES: [Feature; 15] = [
         description: "Imports VS Code Copilot chat sessions as archived threads.",
         is_enabled: vscode_import::enabled,
         set_enabled: vscode_import::set_enabled,
+        options: OFF_ON_OPTIONS,
+        current: vscode_import_current,
+        set_option: vscode_import_set_option,
     },
     Feature {
         id: "chat_custom_agents_enabled",
@@ -120,6 +366,9 @@ const FEATURES: [Feature; 15] = [
         description: "Loads .github/agents and .github/chatmodes files as chat profiles in trusted workspaces.",
         is_enabled: custom_agents::enabled,
         set_enabled: custom_agents::set_enabled,
+        options: OFF_ON_OPTIONS,
+        current: custom_agents_current,
+        set_option: custom_agents_set_option,
     },
     Feature {
         id: "chat_participants_enabled",
@@ -127,6 +376,9 @@ const FEATURES: [Feature; 15] = [
         description: "Adds @workspace and @terminal mentions to chat.",
         is_enabled: chat_participants::enabled,
         set_enabled: chat_participants::set_enabled,
+        options: OFF_ON_OPTIONS,
+        current: chat_participants_current,
+        set_option: chat_participants_set_option,
     },
     Feature {
         id: "chat_checkpoints_enabled",
@@ -134,6 +386,9 @@ const FEATURES: [Feature; 15] = [
         description: "Snapshots workspace files before each chat turn so a turn can be restored.",
         is_enabled: checkpoints::enabled,
         set_enabled: checkpoints::set_enabled,
+        options: OFF_ON_OPTIONS,
+        current: checkpoints_current,
+        set_option: checkpoints_set_option,
     },
 ];
 
@@ -145,6 +400,8 @@ pub fn rows(cx: &App) -> Vec<SettingsRow> {
             title: feature.title,
             description: feature.description,
             enabled: (feature.is_enabled)(cx),
+            options: feature.options,
+            selected: (feature.current)(cx),
         })
         .collect()
 }
@@ -159,6 +416,28 @@ pub fn toggle(id: &str, cx: &mut App) -> bool {
         return false;
     };
     (feature.set_enabled)(!(feature.is_enabled)(cx), cx)
+}
+
+/// Selects `option_id` for the Kizra setting `id`.
+///
+/// Unknown setting ids and option ids not offered by that setting are
+/// rejected with a warning and `false`.
+pub fn set_option(id: &str, option_id: &str, cx: &mut App) -> bool {
+    let Some(feature) = feature(id) else {
+        log::warn!("kizra-fork: unknown Kizra setting id: {id}");
+        return false;
+    };
+    if !feature.options.iter().any(|option| option.id == option_id) {
+        log::warn!("kizra-fork: unknown option {option_id} for Kizra setting {id}");
+        return false;
+    }
+    // Re-selecting the current option is a no-op: no config or settings-file
+    // rewrites. This also covers presets Custom, whose current and selected
+    // ids now match exactly.
+    if (feature.current)(cx) == option_id {
+        return true;
+    }
+    (feature.set_option)(option_id, cx)
 }
 
 #[cfg(test)]
@@ -257,10 +536,98 @@ mod tests {
                 title: "Feature",
                 description: "Description",
                 enabled,
+                options: OFF_ON_OPTIONS,
+                selected: if enabled { "on" } else { "off" },
             };
             assert_eq!(
                 row.button_text(),
                 if enabled { "Disable" } else { "Enable" }
+            );
+        }
+    }
+
+    fn option_ids(feature: &Feature) -> Vec<(&'static str, &'static str)> {
+        feature
+            .options
+            .iter()
+            .map(|option| (option.id, option.label))
+            .collect()
+    }
+
+    #[test]
+    fn test_multi_option_rows_have_expected_options() {
+        assert_eq!(
+            option_ids(feature("permissions_presets_enabled").expect("feature")),
+            [
+                ("off", "Off"),
+                ("ask", "Ask"),
+                ("allow-all", "Allow all"),
+                ("autopilot", "Autopilot"),
+                ("custom", "Custom"),
+            ]
+        );
+        assert_eq!(
+            option_ids(feature("markdown_preview_parity_enabled").expect("feature")),
+            [("off", "Off"), ("vscode", "VS Code")]
+        );
+        assert_eq!(
+            option_ids(feature("markdown_custom_css_enabled").expect("feature")),
+            [("off", "Off"), ("trusted", "Trusted workspaces")]
+        );
+        assert_eq!(
+            option_ids(feature("markdown_in_tab_preview_enabled").expect("feature")),
+            [
+                ("off", "New tab"),
+                ("replace", "Replace clean tab"),
+                ("side", "Split pane"),
+            ]
+        );
+        assert_eq!(
+            option_ids(feature("vscode_extensions_enabled").expect("feature")),
+            [
+                ("off", "Off"),
+                ("local", "Local only"),
+                ("openvsx", "Local + Open VSX"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_binary_rows_offer_off_on_options() {
+        for id in [
+            "new_thread_split_button_enabled",
+            "chat_sticky_scroll_enabled",
+            "chat_slash_prompts_enabled",
+            "chat_prompt_files_enabled",
+            "chat_copilotignore_enabled",
+            "chat_skills_dirs_enabled",
+            "chat_vscode_import_enabled",
+            "chat_custom_agents_enabled",
+            "chat_participants_enabled",
+            "chat_checkpoints_enabled",
+        ] {
+            let feature = feature(id).expect("binary feature");
+            assert_eq!(
+                option_ids(feature),
+                [("off", "Off"), ("on", "On")],
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_every_feature_offers_unique_nonempty_options() {
+        for feature in &FEATURES {
+            assert!(!feature.options.is_empty(), "{}", feature.id);
+            let mut ids: Vec<&str> = feature.options.iter().map(|option| option.id).collect();
+            let total = ids.len();
+            ids.sort_unstable();
+            ids.dedup();
+            assert_eq!(ids.len(), total, "{}", feature.id);
+            assert!(
+                feature.options[0].id == "off",
+                "{} should offer off first",
+                feature.id
             );
         }
     }

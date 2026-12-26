@@ -1140,6 +1140,7 @@ enum SettingsPageItem {
     SubPageLink(SubPageLink),
     DynamicItem(DynamicItem),
     ActionLink(ActionLink),
+    KizraOptions(KizraOptionRow),
 }
 
 impl std::fmt::Debug for SettingsPageItem {
@@ -1157,6 +1158,9 @@ impl std::fmt::Debug for SettingsPageItem {
             }
             SettingsPageItem::ActionLink(action_link) => {
                 write!(f, "ActionLink({})", action_link.title)
+            }
+            SettingsPageItem::KizraOptions(row) => {
+                write!(f, "KizraOptions({})", row.title)
             }
         }
     }
@@ -1445,6 +1449,144 @@ impl SettingsPageItem {
                                     on_click(this, window, cx);
                                 })
                             }),
+                        ),
+                )
+                .when(bottom_border, |this| this.child(Divider::horizontal()))
+                .into_any_element(),
+            SettingsPageItem::KizraOptions(row) => v_flex()
+                .group("setting-item")
+                .px_8()
+                .child(
+                    h_flex()
+                        .id(row.title.clone())
+                        .w_full()
+                        .min_w_0()
+                        .justify_between()
+                        .map(apply_padding)
+                        .child(
+                            v_flex()
+                                .relative()
+                                .w_full()
+                                .max_w_1_2()
+                                .child(Label::new(row.title.clone()))
+                                .when_some(row.description.as_ref(), |this, description| {
+                                    this.child(
+                                        Label::new(description.clone())
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted),
+                                    )
+                                }),
+                        )
+                        .child(
+                            // Every option is a tab stop (Tab + Enter/Space
+                            // works); ArrowLeft/ArrowRight move within the row
+                            // and clamp at its ends, mirroring the status-bar
+                            // toolbar pattern in workspace::status_bar.
+                            h_flex()
+                                .role(Role::RadioGroup)
+                                .when_some(
+                                    row.focus_handle.as_ref(),
+                                    |this, handle| this.track_focus(handle),
+                                )
+                                .on_key_down({
+                                    let focus_handle = row.focus_handle.clone();
+                                    cx.listener(
+                                        move |_this,
+                                              event: &gpui::KeyDownEvent,
+                                              window,
+                                              cx| {
+                                            if event.keystroke.modifiers.modified() {
+                                                return;
+                                            }
+                                            let forward = match event.keystroke.key.as_str()
+                                            {
+                                                "right" => true,
+                                                "left" => false,
+                                                _ => return,
+                                            };
+                                            let previous = window.focused(cx);
+                                            if forward {
+                                                window.focus_next(cx);
+                                            } else {
+                                                window.focus_prev(cx);
+                                            }
+                                            if let Some(handle) = &focus_handle
+                                                && let Some(previous) = previous
+                                                && !window.focused(cx).is_some_and(|focused| {
+                                                    handle.contains(&focused, window)
+                                                })
+                                            {
+                                                window.focus(&previous, cx);
+                                            }
+                                            cx.stop_propagation();
+                                        },
+                                    )
+                                })
+                                .gap_1()
+                                .children(row.options.iter().map(|option| {
+                                    let is_selected = option.id == row.selected;
+                                    let row_id = row.id;
+                                    let option_id = option.id;
+                                    Button::new(
+                                        (row_id.into(), option_id.into()),
+                                        option.label,
+                                    )
+                                    .style(if is_selected {
+                                        ButtonStyle::Filled
+                                    } else {
+                                        ButtonStyle::OutlinedGhost
+                                    })
+                                    .size(ButtonSize::Medium)
+                                    .disabled(option.disabled)
+                                    .tab_index(0_isize)
+                                    .aria_role(Role::RadioButton)
+                                    .aria_label(if is_selected {
+                                        format!("{}: {}, selected", row.title, option.label)
+                                    } else {
+                                        format!("{}: {}", row.title, option.label)
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if !kizra_fork::settings_page::set_option(
+                                            row_id, option_id, cx,
+                                        ) {
+                                            return;
+                                        }
+                                        refresh_kizra_page_items(this, cx);
+                                        // Preset applies write the settings file
+                                        // asynchronously, so the selected segment
+                                        // can still read stale on this frame.
+                                        // Rebuild again on the next two frames
+                                        // (the SettingsStore observer also
+                                        // rebuilds when the write lands).
+                                        let weak = cx.weak_entity();
+                                        window.on_next_frame(move |window, cx| {
+                                            let Some(settings_window) = weak.upgrade(cx)
+                                            else {
+                                                return;
+                                            };
+                                            settings_window.update(cx, |this, window, cx| {
+                                                refresh_kizra_page_items(this, cx);
+                                                cx.notify();
+                                                let weak = cx.weak_entity();
+                                                window.on_next_frame(move |window, cx| {
+                                                    let Some(settings_window) =
+                                                        weak.upgrade(cx)
+                                                    else {
+                                                        return;
+                                                    };
+                                                    settings_window.update(
+                                                        cx,
+                                                        |this, _, cx| {
+                                                            refresh_kizra_page_items(this, cx);
+                                                            cx.notify();
+                                                        },
+                                                    );
+                                                });
+                                            });
+                                        });
+                                        cx.refresh_windows();
+                                    }))
+                                })),
                         ),
                 )
                 .when(bottom_border, |this| this.child(Divider::horizontal()))
@@ -1762,6 +1904,42 @@ impl PartialEq for ActionLink {
     }
 }
 
+/// A Kizra settings row rendered as segmented option buttons.
+#[derive(Clone)]
+struct KizraOptionRow {
+    id: &'static str,
+    title: SharedString,
+    description: Option<SharedString>,
+    options: Vec<kizra_fork::settings_page::SettingsOption>,
+    selected: &'static str,
+    files: FileMask,
+    /// Container focus handle used to clamp arrow-key focus movement to
+    /// this row. Preserved across page rebuilds by
+    /// `refresh_kizra_page_items`; excluded from `PartialEq` (identity, not
+    /// value). `None` only in tests that build rows without an app context.
+    focus_handle: Option<FocusHandle>,
+}
+
+impl PartialEq for KizraOptionRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.title == other.title
+            && self.description == other.description
+            && self.files == other.files
+            && self.selected == other.selected
+            && self
+                .options
+                .iter()
+                .map(|option| (option.id, option.label))
+                .collect::<Vec<_>>()
+                == other
+                    .options
+                    .iter()
+                    .map(|option| (option.id, option.label))
+                    .collect::<Vec<_>>()
+    }
+}
+
 fn all_language_names(cx: &App) -> Vec<SharedString> {
     let state = workspace::AppState::global(cx);
     state
@@ -1878,6 +2056,11 @@ impl SettingsWindow {
                 this.list_state.remeasure();
                 ui_font_size = new_ui_font_size;
             }
+
+            // Kizra segmented rows snapshot fork state at build time (e.g. the
+            // active permission preset); rebuild them when settings change so
+            // an async preset write is reflected once it lands.
+            refresh_kizra_page_items(this, cx);
 
             cx.notify();
         })
@@ -2294,7 +2477,8 @@ impl SettingsWindow {
                             any_found_since_last_header = true;
                         }
                     }
-                    SettingsPageItem::ActionLink(ActionLink { files, .. }) => {
+                    SettingsPageItem::ActionLink(ActionLink { files, .. })
+                    | SettingsPageItem::KizraOptions(KizraOptionRow { files, .. }) => {
                         if !files.contains(current_file) {
                             page_filter[index] = false;
                         } else {
@@ -2549,6 +2733,44 @@ impl SettingsWindow {
                             key_index,
                             action_link.title.as_ref(),
                         );
+                    }
+                    SettingsPageItem::KizraOptions(row) => {
+                        let mut parts = vec![page.title, header_str, row.title.as_ref()];
+                        if let Some(description) = row.description.as_ref() {
+                            parts.push(description.as_ref());
+                        }
+                        for option in &row.options {
+                            parts.push(option.label);
+                            parts.push(option.id);
+                        }
+                        documents.push(SearchDocument {
+                            id: key_index,
+                            words: split_into_words(&parts),
+                        });
+                        push_candidates(
+                            &mut fuzzy_match_candidates,
+                            key_index,
+                            row.title.as_ref(),
+                        );
+                        if let Some(description) = row.description.as_ref() {
+                            push_candidates(
+                                &mut fuzzy_match_candidates,
+                                key_index,
+                                description.as_ref(),
+                            );
+                        }
+                        for option in &row.options {
+                            push_candidates(
+                                &mut fuzzy_match_candidates,
+                                key_index,
+                                option.label,
+                            );
+                            push_candidates(
+                                &mut fuzzy_match_candidates,
+                                key_index,
+                                option.id,
+                            );
+                        }
                     }
                 }
                 push_candidates(&mut fuzzy_match_candidates, key_index, page.title);
@@ -4748,36 +4970,48 @@ impl Render for SettingsWindow {
     }
 }
 
+/// Regenerates the Kizra page items from live fork state, in place.
+///
+/// Item count/order are static, so filter-table indices stay aligned.
+fn refresh_kizra_page_items(settings_window: &mut SettingsWindow, cx: &App) {
+    let Some(page_index) = settings_window
+        .pages
+        .iter()
+        .position(|page| page.title == "Kizra")
+    else {
+        return;
+    };
+    // Preserve per-row container focus handles across the rebuild so keyboard
+    // focus inside a row survives activation and settings-store refreshes.
+    let mut focus_handles: std::collections::HashMap<&'static str, Option<FocusHandle>> =
+        std::collections::HashMap::new();
+    for item in settings_window.pages[page_index].items.iter() {
+        if let SettingsPageItem::KizraOptions(row) = item {
+            focus_handles.insert(row.id, row.focus_handle.clone());
+        }
+    }
+    let mut fresh_items = kizra_settings_page(cx).items;
+    for item in fresh_items.iter_mut() {
+        if let SettingsPageItem::KizraOptions(row) = item
+            && let Some(focus_handle) = focus_handles.get(row.id)
+        {
+            row.focus_handle = focus_handle.clone();
+        }
+    }
+    settings_window.pages[page_index].items = fresh_items;
+}
+
 fn kizra_settings_page(cx: &App) -> SettingsPage {
     let mut items = vec![SettingsPageItem::SectionHeader("Kizra Additions")];
     for row in kizra_fork::settings_page::rows(cx) {
-        let row_id = row.id;
-        items.push(SettingsPageItem::ActionLink(ActionLink {
+        items.push(SettingsPageItem::KizraOptions(KizraOptionRow {
+            id: row.id,
             title: row.title.into(),
             description: Some(row.description.into()),
-            button_text: row.button_text().into(),
-            on_click: Arc::new(move |settings_window, _window, cx| {
-                if !kizra_fork::settings_page::toggle(row_id, cx) {
-                    return;
-                }
-                let rows = kizra_fork::settings_page::rows(cx);
-                for item in settings_window
-                    .pages
-                    .iter_mut()
-                    .filter(|page| page.title == "Kizra")
-                    .flat_map(|page| page.items.iter_mut())
-                {
-                    let SettingsPageItem::ActionLink(link) = item else {
-                        continue;
-                    };
-                    let link_title: &str = link.title.as_ref();
-                    if let Some(row) = rows.iter().find(|row| row.title == link_title) {
-                        link.button_text = row.button_text().into();
-                    }
-                }
-                cx.refresh_windows();
-            }),
+            options: row.options.to_vec(),
+            selected: row.selected,
             files: USER,
+            focus_handle: Some(cx.focus_handle()),
         }));
     }
     SettingsPage {
@@ -7804,6 +8038,89 @@ pub mod test {
             on_click: Arc::new(|_, _, _| {}),
             files: USER,
         })
+    }
+
+    fn test_kizra_options(title: &'static str, selected: &'static str) -> SettingsPageItem {
+        SettingsPageItem::KizraOptions(KizraOptionRow {
+            id: "test_kizra_row",
+            title: SharedString::from(title),
+            description: Some(SharedString::from("A Kizra test row.")),
+            options: vec![
+                kizra_fork::settings_page::SettingsOption {
+                    id: "off",
+                    label: "Off",
+                    disabled: false,
+                },
+                kizra_fork::settings_page::SettingsOption {
+                    id: "ask",
+                    label: "Ask",
+                    disabled: false,
+                },
+                kizra_fork::settings_page::SettingsOption {
+                    id: "allow-all",
+                    label: "Allow all",
+                    disabled: false,
+                },
+                kizra_fork::settings_page::SettingsOption {
+                    id: "autopilot",
+                    label: "Autopilot",
+                    disabled: false,
+                },
+            ],
+            selected,
+            files: USER,
+            focus_handle: None,
+        })
+    }
+
+    #[test]
+    fn test_kizra_options_equality_uses_title_selected_and_option_ids() {
+        let item = test_kizra_options("Permission Presets", "ask");
+        assert_eq!(item, test_kizra_options("Permission Presets", "ask"));
+        assert_ne!(item, test_kizra_options("Permission Presets", "off"));
+        assert_ne!(item, test_kizra_options("Other Presets", "ask"));
+        assert_eq!(
+            format!("{:?}", item),
+            "KizraOptions(Permission Presets)"
+        );
+    }
+
+    #[gpui::test]
+    fn kizra_options_row_renders_and_indexes(cx: &mut gpui::TestAppContext) {
+        let (settings_window, cx) = cx.add_window_view(|window, cx| {
+            register_settings(cx);
+            let mut settings_window = settings_window_with_items(
+                vec![
+                    SettingsPageItem::SectionHeader("Kizra Additions"),
+                    test_kizra_options("Permission Presets", "ask"),
+                ],
+                window,
+                cx,
+            );
+            settings_window.build_search_index();
+            settings_window
+        });
+        cx.simulate_resize(gpui::size(px(900.), px(500.)));
+        cx.run_until_parked();
+        let view = cx.update(|_, cx| cx.new(|_| TestSettingsPage(settings_window.clone())));
+        draw_settings_page(&view, px(600.), px(300.), cx);
+        settings_window.read_with(cx, |settings_window, _| {
+            let search_index = settings_window.search_index.as_ref().unwrap();
+            assert!(
+                search_index
+                    .documents
+                    .iter()
+                    .any(|document| document.words.iter().any(|word| word == "autopilot")),
+                "option labels should be searchable"
+            );
+            match &settings_window.pages[0].items[1] {
+                SettingsPageItem::KizraOptions(row) => {
+                    assert_eq!(row.selected, "ask");
+                    assert_eq!(row.options.len(), 4);
+                }
+                item => panic!("unexpected item: {item:?}"),
+            }
+        });
     }
 
     fn draw_settings_page(

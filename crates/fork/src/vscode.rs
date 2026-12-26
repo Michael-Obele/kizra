@@ -21,6 +21,7 @@ use workspace::notifications::{NotificationId, simple_message_notification::Mess
 use crate::config;
 
 const ENABLED_KEY: &str = "vscode_extensions_enabled";
+const SOURCE_KEY: &str = "vscode_extension_source";
 const HOST_SCRIPT: &str = include_str!("vscode_host.js");
 const HOST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_MATCHES: usize = 50;
@@ -59,7 +60,7 @@ pub struct RunVsCodeExtensionCommand {
     pub command_title: String,
 }
 
-struct VsCodeExtensionsEnabled(bool);
+struct VsCodeExtensionsEnabled(&'static str);
 
 impl Global for VsCodeExtensionsEnabled {}
 
@@ -122,8 +123,30 @@ struct RawPackageJson {
     contributes: Option<Value>,
 }
 
+/// Resolves the extension source from the stored string and legacy bool.
+///
+/// A valid stored source wins; anything else derives from the legacy
+/// boolean key (`"local"` when enabled, `"off"` otherwise).
+fn resolve_extension_source(stored: Option<&str>, legacy_enabled: bool) -> &'static str {
+    match stored {
+        Some("off") => "off",
+        Some("local") => "local",
+        Some("openvsx") => "openvsx",
+        _ => {
+            if legacy_enabled {
+                "local"
+            } else {
+                "off"
+            }
+        }
+    }
+}
+
 pub fn init(cx: &mut App) {
-    cx.set_global(VsCodeExtensionsEnabled(config::load_bool(ENABLED_KEY)));
+    cx.set_global(VsCodeExtensionsEnabled(resolve_extension_source(
+        config::get_string(SOURCE_KEY, cx).as_deref(),
+        config::load_bool(ENABLED_KEY),
+    )));
     cx.set_global(VsCodeCatalog {
         loaded: false,
         extensions: Vec::new(),
@@ -140,18 +163,52 @@ pub fn init(cx: &mut App) {
     GlobalCommandPaletteInterceptor::set(cx, command_interceptor);
 }
 
-pub fn enabled(cx: &App) -> bool {
+/// The VS Code extension source: `"off"`, `"local"`, or `"openvsx"`.
+pub fn extension_source(cx: &App) -> &'static str {
     cx.try_global::<VsCodeExtensionsEnabled>()
-        .is_none_or(|enabled| enabled.0)
+        .map_or("local", |enabled| enabled.0)
+}
+
+pub fn enabled(cx: &App) -> bool {
+    extension_source(cx) != "off"
 }
 
 pub fn set_enabled(value: bool, cx: &mut App) -> bool {
-    if !config::save_bool(ENABLED_KEY, value) {
-        log::warn!("kizra-fork: failed to persist {}", ENABLED_KEY);
+    // Enabling keeps an existing non-off source; a fresh enable is local-only.
+    let mode = if value && extension_source(cx) != "off" {
+        extension_source(cx)
+    } else if value {
+        "local"
+    } else {
+        "off"
+    };
+    set_extension_source(mode, cx)
+}
+
+/// Sets the extension source (`"off"`, `"local"`, or `"openvsx"`).
+///
+/// Writes both the string source key and the legacy boolean key (on for any
+/// source other than `"off"`) so older builds keep working.
+pub fn set_extension_source(source: &str, cx: &mut App) -> bool {
+    let source = match source {
+        "off" => "off",
+        "local" => "local",
+        "openvsx" => "openvsx",
+        other => {
+            log::warn!("kizra-fork: unknown VS Code extension source: {other}");
+            return false;
+        }
+    };
+    if !config::set_string_and_bool(SOURCE_KEY, source, ENABLED_KEY, source != "off", cx) {
+        log::warn!(
+            "kizra-fork: failed to persist {} / {}",
+            SOURCE_KEY,
+            ENABLED_KEY
+        );
         config::notify_save_error(cx);
         return false;
     }
-    cx.global_mut::<VsCodeExtensionsEnabled>().0 = value;
+    cx.global_mut::<VsCodeExtensionsEnabled>().0 = source;
     cx.refresh_windows();
     true
 }
@@ -1004,6 +1061,18 @@ fn show_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_resolve_extension_source_prefers_valid_stored_source() {
+        assert_eq!(resolve_extension_source(Some("off"), true), "off");
+        assert_eq!(resolve_extension_source(Some("local"), false), "local");
+        assert_eq!(resolve_extension_source(Some("openvsx"), false), "openvsx");
+        assert_eq!(resolve_extension_source(Some("bogus"), true), "local");
+        assert_eq!(resolve_extension_source(Some("bogus"), false), "off");
+        assert_eq!(resolve_extension_source(None, true), "local");
+        assert_eq!(resolve_extension_source(None, false), "off");
+        assert_eq!(SOURCE_KEY, "vscode_extension_source");
+    }
 
     #[test]
     fn test_parse_commands_ids_titles_and_nls() {

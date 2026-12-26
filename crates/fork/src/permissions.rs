@@ -87,6 +87,23 @@ pub fn current_preset(
     PermissionPreset::Ask
 }
 
+/// Derives the active preset from the compiled tool permission settings.
+pub fn current_preset_for(cx: &App) -> PermissionPreset {
+    let permissions = &AgentSettings::get_global(cx).tool_permissions;
+    let owned_allows = AUTOPILOT_EDIT_TOOLS
+        .iter()
+        .filter(|tool| {
+            permissions.tools.get(**tool).and_then(|rules| rules.default)
+                == Some(ToolPermissionMode::Allow)
+        })
+        .count();
+    current_preset(
+        permissions.default,
+        owned_allows,
+        AUTOPILOT_EDIT_TOOLS.len(),
+    )
+}
+
 /// Short label for the active preset in the composer toolbar.
 pub fn preset_label(preset: PermissionPreset) -> &'static str {
     match preset {
@@ -94,6 +111,35 @@ pub fn preset_label(preset: PermissionPreset) -> &'static str {
         PermissionPreset::AllowAll => "Allow all",
         PermissionPreset::Autopilot => "Autopilot",
         PermissionPreset::Custom => "Custom permissions",
+    }
+}
+
+/// Maps the active preset to its settings-page option id.
+///
+/// `Custom` (settings diverge from every preset, e.g. an explicit Deny)
+/// reports as `"custom"` so the segmented row never paints Ask/Autopilot as
+/// selected while the effective behaviour is something else. Selecting
+/// Custom only enables presets without applying any preset (see
+/// `crate::settings_page`), preserving the user's own rules.
+pub fn option_id_for_preset(presets_on: bool, preset: PermissionPreset) -> &'static str {
+    if !presets_on {
+        return "off";
+    }
+    match preset {
+        PermissionPreset::Ask => "ask",
+        PermissionPreset::Custom => "custom",
+        PermissionPreset::AllowAll => "allow-all",
+        PermissionPreset::Autopilot => "autopilot",
+    }
+}
+
+/// Maps a settings-page option id to its preset; `"off"` has no preset.
+pub fn preset_for_option_id(option_id: &str) -> Option<PermissionPreset> {
+    match option_id {
+        "ask" => Some(PermissionPreset::Ask),
+        "allow-all" => Some(PermissionPreset::AllowAll),
+        "autopilot" => Some(PermissionPreset::Autopilot),
+        _ => None,
     }
 }
 
@@ -137,56 +183,64 @@ pub fn apply_preset(preset: PermissionPreset, cx: &mut App) {
 
     let global_default = preset.global_default();
 
-    SettingsStore::global(cx).update_settings_file(<dyn Fs>::global(cx), move |settings, _| {
-        let agent = settings.agent.get_or_insert_default();
-        {
-            let permissions = agent.tool_permissions.get_or_insert_default();
-            // An explicit global Deny is only replaced by the preset whose
-            // whole point is allowing everything; Ask/Autopilot keep it.
-            let keep_deny = preset != PermissionPreset::AllowAll
-                && permissions.default == Some(ToolPermissionMode::Deny);
-            if !keep_deny {
-                permissions.default = Some(global_default);
+    let completion = SettingsStore::global(cx).update_settings_file_with_completion(
+        <dyn Fs>::global(cx),
+        move |settings, _| {
+            let agent = settings.agent.get_or_insert_default();
+            {
+                let permissions = agent.tool_permissions.get_or_insert_default();
+                // An explicit global Deny is only replaced by the preset whose
+                // whole point is allowing everything; Ask/Autopilot keep it.
+                let keep_deny = preset != PermissionPreset::AllowAll
+                    && permissions.default == Some(ToolPermissionMode::Deny);
+                if !keep_deny {
+                    permissions.default = Some(global_default);
+                }
             }
-        }
-        for tool_id in AUTOPILOT_EDIT_TOOLS {
-            let current = agent
-                .tool_permissions
-                .as_ref()
-                .and_then(|permissions| permissions.tools.get(tool_id))
-                .and_then(|rules| rules.default);
-            match resolve_tool_default(preset, tool_id, current) {
-                Some(mode) => agent.set_tool_default_permission(tool_id, mode),
-                None => {
-                    if let Some(rules) = agent
-                        .tool_permissions
-                        .as_mut()
-                        .and_then(|permissions| permissions.tools.get_mut(tool_id))
-                    {
-                        rules.default = None;
+            for tool_id in AUTOPILOT_EDIT_TOOLS {
+                let current = agent
+                    .tool_permissions
+                    .as_ref()
+                    .and_then(|permissions| permissions.tools.get(tool_id))
+                    .and_then(|rules| rules.default);
+                match resolve_tool_default(preset, tool_id, current) {
+                    Some(mode) => agent.set_tool_default_permission(tool_id, mode),
+                    None => {
+                        if let Some(rules) = agent
+                            .tool_permissions
+                            .as_mut()
+                            .and_then(|permissions| permissions.tools.get_mut(tool_id))
+                        {
+                            rules.default = None;
+                        }
                     }
                 }
             }
-        }
-    });
+        },
+    );
+    // The settings-file write lands asynchronously; surface failures instead
+    // of dropping the completion receiver, and refresh windows once the new
+    // settings are compiled so preset highlights catch up.
+    cx.spawn(async move |async_cx| {
+        let outcome = completion.await;
+        async_cx.update(|cx| match outcome {
+            Ok(Ok(())) => cx.refresh_windows(),
+            Ok(Err(error)) => {
+                log::warn!("kizra-fork: failed to save permission preset: {error}");
+                // Same user-visible surface set_enabled failures use; settings_ui
+                // has no toast plumbing of its own to reuse here.
+                config::notify_save_error(cx);
+            }
+            Err(_) => log::warn!("kizra-fork: permission preset settings write was cancelled"),
+        });
+    })
+    .detach();
 }
 
 /// Renders the composer toolbar button showing the active permission preset.
 pub fn permissions_button(cx: &App) -> impl IntoElement {
-    let permissions = &AgentSettings::get_global(cx).tool_permissions;
-    let owned_allows = AUTOPILOT_EDIT_TOOLS
-        .iter()
-        .filter(|tool| {
-            permissions.tools.get(**tool).and_then(|rules| rules.default)
-                == Some(ToolPermissionMode::Allow)
-        })
-        .count();
     let enabled = presets_enabled(cx);
-    let preset = current_preset(
-        permissions.default,
-        owned_allows,
-        AUTOPILOT_EDIT_TOOLS.len(),
-    );
+    let preset = current_preset_for(cx);
     let label = if enabled {
         preset_label(preset)
     } else {
@@ -503,5 +557,35 @@ mod tests {
                 config::merge_bool("{}", PRESETS_ENABLED_KEY, enabled).expect("valid JSON");
             assert_eq!(config::parse_bool(&contents, PRESETS_ENABLED_KEY), enabled);
         }
+    }
+
+    #[test]
+    fn test_preset_option_id_mapping() {
+        assert_eq!(option_id_for_preset(false, PermissionPreset::Ask), "off");
+        assert_eq!(option_id_for_preset(false, PermissionPreset::AllowAll), "off");
+        assert_eq!(option_id_for_preset(true, PermissionPreset::Ask), "ask");
+        assert_eq!(option_id_for_preset(true, PermissionPreset::Custom), "custom");
+        assert_eq!(
+            option_id_for_preset(true, PermissionPreset::AllowAll),
+            "allow-all"
+        );
+        assert_eq!(
+            option_id_for_preset(true, PermissionPreset::Autopilot),
+            "autopilot"
+        );
+        assert_eq!(
+            preset_for_option_id("ask"),
+            Some(PermissionPreset::Ask)
+        );
+        assert_eq!(
+            preset_for_option_id("allow-all"),
+            Some(PermissionPreset::AllowAll)
+        );
+        assert_eq!(
+            preset_for_option_id("autopilot"),
+            Some(PermissionPreset::Autopilot)
+        );
+        assert_eq!(preset_for_option_id("off"), None);
+        assert_eq!(preset_for_option_id("bogus"), None);
     }
 }

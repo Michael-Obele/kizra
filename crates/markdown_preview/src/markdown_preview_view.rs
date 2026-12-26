@@ -268,6 +268,12 @@ impl MarkdownPreviewView {
                 let Some(pane) = workspace.pane_for_item_id(item.item_id()) else {
                     return;
                 };
+                // Kizra split-pane mode: auto-preview beside the editor too,
+                // never replacing it in this pane.
+                if kizra_fork::markdown_preview::in_tab_mode(cx) == "side" {
+                    Self::open_preview_to_the_side_of_pane(workspace, editor, pane, window, cx);
+                    return;
+                }
                 let replaces_editor = !item.is_dirty(cx);
                 let replaces_temporary_editor =
                     replaces_editor && pane.read(cx).is_active_preview_item(item.item_id());
@@ -373,6 +379,11 @@ impl MarkdownPreviewView {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
+        // Kizra split-pane mode: preview beside the editor, editor stays open.
+        if kizra_fork::markdown_preview::in_tab_mode(cx) == "side" {
+            Self::open_preview_to_the_side_of_pane(workspace, editor, pane, window, cx);
+            return;
+        }
         let editor_item_id = editor.entity_id();
         let editor_index = pane.read(cx).index_for_item(&editor);
         let target_buffer = editor.read(cx).buffer().read(cx).as_singleton();
@@ -4250,6 +4261,30 @@ mod tests {
         cx.run_until_parked();
 
         dispatch_close_and_return_to_editor(cx, &multi_workspace, &preview);
+        cx.run_until_parked();
+
+        assert_editor_is_active_and_focused(cx, &multi_workspace, &editor);
+        assert_no_markdown_preview_items(cx, &multi_workspace);
+    }
+
+    #[gpui::test]
+    async fn close_and_return_via_focus_handle_dispatch_returns_to_source_editor(
+        cx: &mut TestAppContext,
+    ) {
+        let (multi_workspace, editor) =
+            open_markdown_file(cx, "note.md", "# Note\n\nBody text\n").await;
+        let preview = open_preview_for_active_editor(cx, &multi_workspace);
+        cx.run_until_parked();
+
+        multi_workspace
+            .update(cx, |_, window, cx| {
+                preview.read(cx).focus_handle(cx).dispatch_action(
+                    &CloseAndReturnToEditor,
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
         cx.run_until_parked();
 
         assert_editor_is_active_and_focused(cx, &multi_workspace, &editor);

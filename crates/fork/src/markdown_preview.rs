@@ -22,21 +22,43 @@ gpui::actions!(
 
 const PARITY_ENABLED_KEY: &str = "markdown_preview_parity_enabled";
 const IN_TAB_ENABLED_KEY: &str = "markdown_in_tab_preview_enabled";
+const IN_TAB_MODE_KEY: &str = "markdown_in_tab_mode";
 
 struct MarkdownPreviewParityEnabled(bool);
 
 impl Global for MarkdownPreviewParityEnabled {}
 
-struct MarkdownInTabPreviewEnabled(bool);
+struct MarkdownInTabPreviewEnabled(&'static str);
 
 impl Global for MarkdownInTabPreviewEnabled {}
+
+/// Resolves the in-tab preview mode from the stored string and legacy bool.
+///
+/// A valid stored mode wins; anything else (absent, wrong-typed, or an
+/// unknown string) derives from the legacy boolean key so existing configs
+/// keep their behaviour.
+fn resolve_in_tab_mode(stored: Option<&str>, legacy_enabled: bool) -> &'static str {
+    match stored {
+        Some("off") => "off",
+        Some("replace") => "replace",
+        Some("side") => "side",
+        _ => {
+            if legacy_enabled {
+                "replace"
+            } else {
+                "off"
+            }
+        }
+    }
+}
 
 pub fn init(cx: &mut App) {
     cx.set_global(MarkdownPreviewParityEnabled(config::load_bool(
         PARITY_ENABLED_KEY,
     )));
-    cx.set_global(MarkdownInTabPreviewEnabled(config::load_bool(
-        IN_TAB_ENABLED_KEY,
+    cx.set_global(MarkdownInTabPreviewEnabled(resolve_in_tab_mode(
+        config::get_string(IN_TAB_MODE_KEY, cx).as_deref(),
+        config::load_bool(IN_TAB_ENABLED_KEY),
     )));
     cx.on_action(|_: &EnableKizraMarkdownPreviewStyle, cx| {
         set_enabled(true, cx);
@@ -69,19 +91,47 @@ pub fn enabled(cx: &App) -> bool {
 }
 
 pub fn set_in_tab_enabled(enabled: bool, cx: &mut App) -> bool {
-    if !config::save_bool(IN_TAB_ENABLED_KEY, enabled) {
-        log::warn!("kizra-fork: failed to persist {}", IN_TAB_ENABLED_KEY);
+    set_in_tab_mode(if enabled { "replace" } else { "off" }, cx)
+}
+
+/// Sets the in-tab preview mode (`"off"`, `"replace"`, or `"side"`).
+///
+/// Writes both the string mode key and the legacy boolean key (on for any
+/// mode other than `"off"`) so older builds and the action toggles keep
+/// working.
+pub fn set_in_tab_mode(mode: &str, cx: &mut App) -> bool {
+    let mode = match mode {
+        "off" => "off",
+        "replace" => "replace",
+        "side" => "side",
+        other => {
+            log::warn!("kizra-fork: unknown markdown in-tab mode: {other}");
+            return false;
+        }
+    };
+    let enabled = mode != "off";
+    if !config::set_string_and_bool(IN_TAB_MODE_KEY, mode, IN_TAB_ENABLED_KEY, enabled, cx) {
+        log::warn!(
+            "kizra-fork: failed to persist {} / {}",
+            IN_TAB_MODE_KEY,
+            IN_TAB_ENABLED_KEY
+        );
         config::notify_save_error(cx);
         return false;
     }
-    cx.global_mut::<MarkdownInTabPreviewEnabled>().0 = enabled;
+    cx.global_mut::<MarkdownInTabPreviewEnabled>().0 = mode;
     cx.refresh_windows();
     true
 }
 
-pub fn in_tab_enabled(cx: &App) -> bool {
+/// The current in-tab preview mode: `"off"`, `"replace"`, or `"side"`.
+pub fn in_tab_mode(cx: &App) -> &'static str {
     cx.try_global::<MarkdownInTabPreviewEnabled>()
-        .is_none_or(|in_tab| in_tab.0)
+        .map_or("replace", |in_tab| in_tab.0)
+}
+
+pub fn in_tab_enabled(cx: &App) -> bool {
+    in_tab_mode(cx) != "off"
 }
 
 pub fn apply_style(mut style: MarkdownStyle, cx: &App) -> MarkdownStyle {
@@ -144,6 +194,18 @@ mod tests {
     use super::*;
     use gpui::{FontWeight, TextStyleRefinement};
     use markdown::HeadingLevelStyles;
+
+    #[test]
+    fn test_resolve_in_tab_mode_prefers_valid_stored_mode() {
+        assert_eq!(resolve_in_tab_mode(Some("off"), true), "off");
+        assert_eq!(resolve_in_tab_mode(Some("replace"), false), "replace");
+        assert_eq!(resolve_in_tab_mode(Some("side"), false), "side");
+        assert_eq!(resolve_in_tab_mode(Some("bogus"), true), "replace");
+        assert_eq!(resolve_in_tab_mode(Some("bogus"), false), "off");
+        assert_eq!(resolve_in_tab_mode(None, true), "replace");
+        assert_eq!(resolve_in_tab_mode(None, false), "off");
+        assert_eq!(IN_TAB_MODE_KEY, "markdown_in_tab_mode");
+    }
 
     #[test]
     fn test_markdown_preview_toggle_keys_are_distinct() {

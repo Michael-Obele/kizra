@@ -26,6 +26,20 @@ const KNOWN_TOGGLE_KEYS: [&str; 15] = [
     "chat_checkpoints_enabled",
 ];
 
+/// String mode keys mirrored by legacy boolean toggles.
+///
+/// Corrupt-config repair drops these (except a key being written in the same
+/// merge) so string features fail closed on repair exactly like booleans:
+/// a preserved valid string would otherwise outrank the repaired-off bool
+/// at the next init and silently resurrect the feature.
+const STRING_MODE_KEYS: [&str; 2] = ["markdown_in_tab_mode", "vscode_extension_source"];
+
+fn drop_string_mode_keys(object: &mut serde_json::Map<String, serde_json::Value>) {
+    for key in STRING_MODE_KEYS {
+        object.remove(key);
+    }
+}
+
 static CONFIG_WRITE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn config_file_path() -> PathBuf {
@@ -186,19 +200,12 @@ pub fn load_bool(key: &str) -> bool {
     }
 }
 
-/// Writes a persisted boolean toggle atomically, preserving other keys.
-pub fn save_bool(key: &str, value: bool) -> bool {
+fn write_merged_config(
+    existing: Option<&str>,
+    merged: Option<(String, bool)>,
+) -> bool {
     let path = config_file_path();
-    let existing = match read_regular_config(&path) {
-        Ok(existing) => existing,
-        Err(error) => {
-            log::warn!("kizra-fork: failed to read {}: {error}", path.display());
-            return false;
-        }
-    };
-    let Some((contents, repaired)) =
-        merge_bool_or_repair(existing.as_deref().unwrap_or("{}"), key, value)
-    else {
+    let Some((contents, repaired)) = merged else {
         log::warn!("kizra-fork: failed to serialize {FORK_CONFIG_FILE}");
         return false;
     };
@@ -206,13 +213,121 @@ pub fn save_bool(key: &str, value: bool) -> bool {
         log::warn!(
             "kizra-fork: invalid {FORK_CONFIG_FILE}; all toggles were off, writing a repaired config"
         );
-        if let Some(corrupt) = existing.as_deref()
+        if let Some(corrupt) = existing
             && !backup_corrupt_config(&path, corrupt)
         {
             return false;
         }
     }
     write_config_atomically(&path, &contents)
+}
+
+fn read_existing_config() -> Option<Option<String>> {
+    let path = config_file_path();
+    match read_regular_config(&path) {
+        Ok(existing) => Some(existing),
+        Err(error) => {
+            log::warn!("kizra-fork: failed to read {}: {error}", path.display());
+            None
+        }
+    }
+}
+
+/// Writes a persisted boolean toggle atomically, preserving other keys.
+pub fn save_bool(key: &str, value: bool) -> bool {
+    let Some(existing) = read_existing_config() else {
+        return false;
+    };
+    let merged = merge_bool_or_repair(existing.as_deref().unwrap_or("{}"), key, value);
+    write_merged_config(existing.as_deref(), merged)
+}
+
+/// Reads a persisted string setting, returning `None` when absent or invalid.
+///
+/// String keys are deliberately not part of `KNOWN_TOGGLE_KEYS`: they carry
+/// modes rather than booleans and have their own exact-match allowlist
+/// validation in their getters (for example `markdown_in_tab_mode` and
+/// `vscode_extension_source`), which map anything unexpected to a default.
+/// A wrong-typed string key therefore yields `None` here, while a corrupt
+/// file yields `None` here and fails closed in `load_bool` separately.
+pub fn get_string(key: &str, _cx: &gpui::App) -> Option<String> {
+    let path = config_file_path();
+    match read_regular_config(&path) {
+        Ok(Some(contents)) => parse_string(&contents, key),
+        Ok(None) => None,
+        Err(error) => {
+            log::warn!("kizra-fork: failed to read {}: {error}", path.display());
+            None
+        }
+    }
+}
+
+/// Writes a persisted string setting atomically, preserving other keys.
+pub fn set_string(key: &str, value: &str, _cx: &mut gpui::App) -> bool {
+    let Some(existing) = read_existing_config() else {
+        return false;
+    };
+    let merged = merge_string_or_repair(existing.as_deref().unwrap_or("{}"), key, value);
+    write_merged_config(existing.as_deref(), merged)
+}
+
+/// Writes a string setting and a boolean toggle in one atomic merge.
+///
+/// Features that persist a mode as a string key plus a legacy boolean mirror
+/// must use this so a failed save can never leave the string on disk while
+/// reporting failure (the valid string wins over the stale bool at init).
+pub fn set_string_and_bool(
+    string_key: &str,
+    string_value: &str,
+    bool_key: &str,
+    value: bool,
+    _cx: &mut gpui::App,
+) -> bool {
+    let Some(existing) = read_existing_config() else {
+        return false;
+    };
+    let merged = merge_string_and_bool_or_repair(
+        existing.as_deref().unwrap_or("{}"),
+        string_key,
+        string_value,
+        bool_key,
+        value,
+    );
+    write_merged_config(existing.as_deref(), merged)
+}
+
+pub(crate) fn parse_string(contents: &str, key: &str) -> Option<String> {
+    let value: serde_json::Value = match serde_json::from_str(contents) {
+        Ok(value) => value,
+        Err(error) => {
+            log::warn!("kizra-fork: invalid {FORK_CONFIG_FILE}: {error}");
+            return None;
+        }
+    };
+    let Some(object) = value.as_object() else {
+        log::warn!("kizra-fork: invalid {FORK_CONFIG_FILE}: expected a JSON object");
+        return None;
+    };
+    for known in KNOWN_TOGGLE_KEYS {
+        if let Some(toggle) = object.get(known)
+            && toggle.as_bool().is_none()
+        {
+            log::warn!(
+                "kizra-fork: invalid {FORK_CONFIG_FILE}: {known} must be a boolean"
+            );
+            return None;
+        }
+    }
+    match object.get(key) {
+        Some(value) => match value.as_str() {
+            Some(text) => Some(text.to_string()),
+            None => {
+                log::warn!("kizra-fork: invalid {FORK_CONFIG_FILE}: expected a string");
+                None
+            }
+        },
+        None => None,
+    }
 }
 
 pub(crate) fn parse_bool(contents: &str, key: &str) -> bool {
@@ -247,6 +362,82 @@ pub(crate) fn parse_bool(contents: &str, key: &str) -> bool {
         },
         None => true,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn merge_string(existing: &str, key: &str, value: &str) -> Option<String> {
+    let mut object: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(existing).ok()?;
+    object.insert(
+        key.to_string(),
+        serde_json::Value::String(value.to_string()),
+    );
+    serde_json::to_string_pretty(&object).ok()
+}
+
+pub(crate) fn merge_string_or_repair(
+    existing: &str,
+    key: &str,
+    value: &str,
+) -> Option<(String, bool)> {
+    if let Some(mut object) = parse_valid_object(existing) {
+        object.insert(key.to_string(), serde_json::Value::String(value.to_string()));
+        return serde_json::to_string_pretty(&object)
+            .ok()
+            .map(|contents| (contents, false));
+    }
+    let mut object = serde_json::from_str::<serde_json::Value>(existing)
+        .ok()
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    for known in KNOWN_TOGGLE_KEYS {
+        object.insert(known.to_string(), serde_json::Value::Bool(false));
+    }
+    drop_string_mode_keys(&mut object);
+    object.insert(key.to_string(), serde_json::Value::String(value.to_string()));
+    serde_json::to_string_pretty(&serde_json::Value::Object(object))
+        .ok()
+        .map(|contents| (contents, true))
+}
+
+pub(crate) fn merge_string_and_bool_or_repair(
+    existing: &str,
+    string_key: &str,
+    string_value: &str,
+    bool_key: &str,
+    bool_value: bool,
+) -> Option<(String, bool)> {
+    if let Some(mut object) = parse_valid_object(existing) {
+        object.insert(
+            string_key.to_string(),
+            serde_json::Value::String(string_value.to_string()),
+        );
+        object.insert(bool_key.to_string(), serde_json::Value::Bool(bool_value));
+        return serde_json::to_string_pretty(&object)
+            .ok()
+            .map(|contents| (contents, false));
+    }
+    let mut object = serde_json::from_str::<serde_json::Value>(existing)
+        .ok()
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    for known in KNOWN_TOGGLE_KEYS {
+        object.insert(
+            known.to_string(),
+            serde_json::Value::Bool(known == bool_key && bool_value),
+        );
+    }
+    drop_string_mode_keys(&mut object);
+    object.insert(
+        string_key.to_string(),
+        serde_json::Value::String(string_value.to_string()),
+    );
+    if !KNOWN_TOGGLE_KEYS.contains(&bool_key) {
+        object.insert(bool_key.to_string(), serde_json::Value::Bool(bool_value));
+    }
+    serde_json::to_string_pretty(&serde_json::Value::Object(object))
+        .ok()
+        .map(|contents| (contents, true))
 }
 
 #[cfg(test)]
@@ -293,6 +484,7 @@ pub(crate) fn merge_bool_or_repair(
             serde_json::Value::Bool(known == key && value),
         );
     }
+    drop_string_mode_keys(&mut object);
     if !KNOWN_TOGGLE_KEYS.contains(&key) {
         object.insert(key.to_string(), serde_json::Value::Bool(value));
     }
@@ -427,5 +619,113 @@ mod tests {
         assert_eq!(value["other"], 7);
         assert_eq!(value["permissions_presets_enabled"], true);
         assert_eq!(parse_bool(&contents, "vscode_extensions_enabled"), false);
+    }
+
+    #[test]
+    fn test_parse_string_round_trips_and_missing_is_none() {
+        assert_eq!(parse_string("{}", "mode"), None);
+        assert_eq!(parse_string(r#"{"other": "x"}"#, "mode"), None);
+        let contents = merge_string("{}", "mode", "side").expect("valid JSON");
+        assert_eq!(parse_string(&contents, "mode").as_deref(), Some("side"));
+        let contents = merge_string(&contents, "mode", "off").expect("valid JSON");
+        assert_eq!(parse_string(&contents, "mode").as_deref(), Some("off"));
+    }
+
+    #[test]
+    fn test_parse_string_wrong_type_and_corrupt_are_none() {
+        assert_eq!(parse_string("not json", "mode"), None);
+        assert_eq!(parse_string("[]", "mode"), None);
+        assert_eq!(parse_string(r#"{"mode": true}"#, "mode"), None);
+        assert_eq!(parse_string(r#"{"mode": 1}"#, "mode"), None);
+        assert_eq!(
+            parse_string(r#"{"permissions_presets_enabled": "no", "mode": "side"}"#, "mode"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_merge_string_preserves_unknown_keys() {
+        let merged = merge_string(r#"{"other": 42, "mode": "off"}"#, "mode", "replace")
+            .expect("valid JSON merges");
+        let value: serde_json::Value = serde_json::from_str(&merged).expect("merged JSON");
+        assert_eq!(value["other"], 42);
+        assert_eq!(value["mode"], "replace");
+        assert!(merge_string("not json", "mode", "off").is_none());
+        assert!(merge_string("[]", "mode", "off").is_none());
+    }
+
+    #[test]
+    fn test_merge_string_or_repair_sets_string_and_keeps_toggles_off() {
+        for invalid in ["not json", "[]", "42"] {
+            let (contents, repaired) =
+                merge_string_or_repair(invalid, "markdown_in_tab_mode", "side")
+                    .expect("repair produces JSON");
+            assert!(repaired);
+            assert_eq!(
+                parse_string(&contents, "markdown_in_tab_mode").as_deref(),
+                Some("side")
+            );
+            for key in KNOWN_TOGGLE_KEYS {
+                assert!(!parse_bool(&contents, key), "{key}");
+            }
+        }
+        let (contents, repaired) =
+            merge_string_or_repair(r#"{"other": 7, "mode": "off"}"#, "mode", "side")
+                .expect("valid merge");
+        assert!(!repaired);
+        let value: serde_json::Value = serde_json::from_str(&contents).expect("merged JSON");
+        assert_eq!(value["other"], 7);
+        assert_eq!(value["mode"], "side");
+    }
+
+    #[test]
+    fn test_merge_string_and_bool_writes_both_keys_and_preserves_unknown() {
+        let (contents, repaired) = merge_string_and_bool_or_repair(
+            r#"{"other": 42, "markdown_in_tab_mode": "off", "markdown_in_tab_preview_enabled": true}"#,
+            "markdown_in_tab_mode",
+            "side",
+            "markdown_in_tab_preview_enabled",
+            true,
+        )
+        .expect("valid merge");
+        assert!(!repaired);
+        let value: serde_json::Value = serde_json::from_str(&contents).expect("merged JSON");
+        assert_eq!(value["other"], 42);
+        assert_eq!(value["markdown_in_tab_mode"], "side");
+        assert_eq!(value["markdown_in_tab_preview_enabled"], true);
+        assert_eq!(
+            parse_string(&contents, "markdown_in_tab_mode").as_deref(),
+            Some("side")
+        );
+        assert!(parse_bool(&contents, "markdown_in_tab_preview_enabled"));
+    }
+
+    #[test]
+    fn test_repair_drops_string_mode_keys_except_the_written_one() {
+        let corrupt = r#"{"permissions_presets_enabled": "no", "markdown_in_tab_mode": "side", "vscode_extension_source": "openvsx"}"#;
+        // Bool repair: both string modes fail closed.
+        let (contents, repaired) =
+            merge_bool_or_repair(corrupt, "chat_sticky_scroll_enabled", true)
+                .expect("repair produces JSON");
+        assert!(repaired);
+        assert_eq!(parse_string(&contents, "markdown_in_tab_mode"), None);
+        assert_eq!(parse_string(&contents, "vscode_extension_source"), None);
+        // Paired repair writing one string key keeps only that key.
+        let (contents, repaired) = merge_string_and_bool_or_repair(
+            corrupt,
+            "vscode_extension_source",
+            "local",
+            "vscode_extensions_enabled",
+            true,
+        )
+        .expect("repair produces JSON");
+        assert!(repaired);
+        assert_eq!(
+            parse_string(&contents, "vscode_extension_source").as_deref(),
+            Some("local")
+        );
+        assert_eq!(parse_string(&contents, "markdown_in_tab_mode"), None);
+        assert!(parse_bool(&contents, "vscode_extensions_enabled"));
+        assert!(!parse_bool(&contents, "chat_sticky_scroll_enabled"));
     }
 }
