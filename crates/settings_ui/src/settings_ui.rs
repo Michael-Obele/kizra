@@ -1550,7 +1550,6 @@ impl SettingsPageItem {
                             // and clamp at its ends, mirroring the status-bar
                             // toolbar pattern in workspace::status_bar.
                             h_flex()
-                                .role(Role::RadioGroup)
                                 .when_some(
                                     row.focus_handle.as_ref(),
                                     |this, handle| this.track_focus(handle),
@@ -1632,21 +1631,21 @@ impl SettingsPageItem {
                                         // rebuilds when the write lands).
                                         let weak = cx.weak_entity();
                                         window.on_next_frame(move |window, cx| {
-                                            let Some(settings_window) = weak.upgrade(cx)
+                                            let Some(settings_window) = weak.upgrade()
                                             else {
                                                 return;
                                             };
-                                            settings_window.update(cx, |this, window, cx| {
+                                            settings_window.update_in(cx, |this, window, cx| {
                                                 refresh_kizra_pages(this, window, cx);
                                                 cx.notify();
                                                 let weak = cx.weak_entity();
                                                 window.on_next_frame(move |window, cx| {
                                                     let Some(settings_window) =
-                                                        weak.upgrade(cx)
+                                                        weak.upgrade()
                                                     else {
                                                         return;
                                                     };
-                                                    settings_window.update(
+                                                    settings_window.update_in(
                                                         cx,
                                                         |this, window, cx| {
                                                             refresh_kizra_pages(this, window, cx);
@@ -5063,9 +5062,7 @@ impl Render for SettingsWindow {
                             .justify_center()
                             .pt_20()
                             .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
-                                backdrop_modal
-                                    .update(cx, |_, cx| cx.emit(gpui::DismissEvent))
-                                    .ok();
+                                backdrop_modal.update(cx, |_, cx| cx.emit(gpui::DismissEvent));
                                 cx.stop_propagation();
                             })
                             .child(modal),
@@ -5252,8 +5249,8 @@ fn kizra_extensions_page(cx: &App) -> SettingsPage {
             )
         };
         items.push(SettingsPageItem::KizraOptions(KizraOptionRow {
-            id: row.id.into(),
-            title: row.name.into(),
+            id: row.id.clone().into(),
+            title: row.name.clone().into(),
             description: Some(description.into()),
             options,
             selected,
@@ -5378,9 +5375,7 @@ fn install_vsix_action_link() -> SettingsPageItem {
                     match extracted {
                         Ok((source, executor)) => {
                             match kizra_fork::extensions::install_local_vsix_with(
-                                &path,
-                                &source,
-                                &executor,
+                                &path, &source, &executor,
                             )
                             .await
                             {
@@ -5400,13 +5395,12 @@ fn install_vsix_action_link() -> SettingsPageItem {
                             }
                         }
                         Err(error) => {
-                            log::warn!(
-                                "kizra-fork: failed to install {}: {error}",
-                                path.display()
-                            );
+                            log::warn!("kizra-fork: failed to install {}: {error}", path.display());
                         }
                     }
-                    async_cx.update(|cx| rebuild_extensions_page(cx));
+                    async_cx
+                        .update(|_, cx| rebuild_extensions_page(cx))
+                        .log_err();
                     Ok(())
                 })
                 .detach_and_log_err(cx);

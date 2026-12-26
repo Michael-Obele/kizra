@@ -58,10 +58,8 @@ impl ExtensionSearchModal {
         let this_weak = cx.weak_entity();
         let editor_subscription = editor.update(cx, |editor, _cx| {
             editor.register_action(move |_: &editor::actions::Newline, window, cx| {
-                if let Some(modal) = this_weak.upgrade(cx) {
-                    modal
-                        .update(cx, |modal, cx| modal.start_search(window, cx))
-                        .ok();
+                if let Some(modal) = this_weak.upgrade() {
+                    modal.update(cx, |modal, cx| modal.start_search(window, cx));
                 }
             })
         });
@@ -264,7 +262,7 @@ impl Render for ExtensionSearchModal {
                             .style(ButtonStyle::Filled)
                             .size(ButtonSize::Medium)
                             .disabled(self.busy)
-                            .on_click(cx.listener(|this, window, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.start_search(window, cx);
                             })),
                     ),
