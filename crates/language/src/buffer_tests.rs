@@ -1171,6 +1171,36 @@ async fn test_outline_with_extra_context(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_markdown_outline_includes_setext_headings(cx: &mut gpui::TestAppContext) {
+    let text = "# Atx Title\n\nSetext Title\n===\n\nSub Title\n---\n";
+
+    let buffer = cx.new(|cx| Buffer::local(text, cx).with_language(markdown_lang(), cx));
+    let snapshot = buffer.update(cx, |buffer, _| buffer.snapshot());
+    let outline = snapshot.outline(None);
+
+    assert_eq!(
+        outline
+            .items
+            .iter()
+            .map(|item| item.text.as_str())
+            .collect::<Vec<_>>(),
+        &["# Atx Title", "Setext Title", "Sub Title"]
+    );
+    // selection_range covers the heading text for setext items.
+    let selection_ranges = outline
+        .items
+        .iter()
+        .map(|item| {
+            (
+                item.selection_range.start.to_offset(&snapshot),
+                item.selection_range.end.to_offset(&snapshot),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(selection_ranges, [(2, 11), (13, 25), (31, 40)]);
+}
+
+#[gpui::test]
 async fn test_outline_selection_range_for_multiline_c_signature(cx: &mut gpui::TestAppContext) {
     let text = indoc! {"
         void

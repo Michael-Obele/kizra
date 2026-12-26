@@ -2258,6 +2258,7 @@ impl MarkdownElement {
                     .id(("markdown-image", range.start))
                     .min_w_0()
                     .max_w_full()
+                    .max_h_full()
                     .when(self.style.rounded_images, |this| this.rounded_md())
                     .mr_1()
                     .mb_1()
@@ -2268,6 +2269,7 @@ impl MarkdownElement {
                             dest_url.clone(),
                             alt_text.clone(),
                             fallback_opens_image_url,
+                            image_start,
                         )
                     }),
             )
@@ -3041,6 +3043,16 @@ impl Element for MarkdownElement {
                                     None,
                                     None,
                                 );
+                            } else if self.image_resolver.is_some()
+                                && !dest_url.starts_with("data:")
+                            {
+                                current_img_block_range = Some(range.clone());
+                                builder.push_image_child(image_fallback_element(
+                                    dest_url.clone(),
+                                    alt_text,
+                                    true,
+                                    range.start,
+                                ));
                             }
                         }
                         MarkdownTag::Paragraph => {
@@ -3848,21 +3860,62 @@ fn collect_image_alt_text(
     }
 }
 
+/// Percent-decoded, length-capped dest for display in the fallback label.
+fn display_image_dest(dest: &str) -> String {
+    let bytes = dest.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let Ok(byte) = u8::from_str_radix(
+                std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or_default(),
+                16,
+            )
+        {
+            decoded.push(byte);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    let decoded = String::from_utf8_lossy(&decoded);
+    const MAX_DISPLAY_CHARS: usize = 100;
+    if decoded.chars().count() > MAX_DISPLAY_CHARS {
+        let mut truncated: String = decoded.chars().take(MAX_DISPLAY_CHARS).collect();
+        truncated.push('…');
+        truncated
+    } else {
+        decoded.into_owned()
+    }
+}
+
 fn image_fallback_element(
     dest_url: SharedString,
     alt_text: Option<SharedString>,
     open_image_url_on_click: bool,
+    range_start: usize,
 ) -> AnyElement {
-    let link_label = alt_text
-        .filter(|alt| !alt.is_empty())
-        .unwrap_or_else(|| dest_url.clone());
-
-    let label = format!("Failed to Load: {link_label}");
-
-    div()
-        .id("image-fallback")
+    let mut element = div()
+        .id(("image-fallback", range_start))
+        .debug_selector(move || format!("markdown_image_fallback_{range_start}"))
         .min_w_0()
-        .child(Label::new(label).color(Color::Warning).underline())
+        .flex()
+        .flex_col();
+
+    if let Some(alt_text) = alt_text.filter(|alt| !alt.is_empty() && alt != &dest_url) {
+        element = element.child(Label::new(alt_text));
+    }
+    element = element.child(
+        Label::new(format!(
+            "Image not found: {}",
+            display_image_dest(&dest_url)
+        ))
+        .color(Color::Muted),
+    );
+
+    element
         .tooltip(Tooltip::text(
             "Image failed to load. Open `zed: log` for more details.",
         ))
@@ -7439,6 +7492,17 @@ mod tests {
     }
 
     #[test]
+    fn test_display_image_dest_decodes_and_truncates() {
+        assert_eq!(display_image_dest("my%20image.png"), "my image.png");
+        assert_eq!(display_image_dest("plain.png"), "plain.png");
+        assert_eq!(display_image_dest("bad%zz.png"), "bad%zz.png");
+        let long = "a".repeat(150);
+        let displayed = display_image_dest(&long);
+        assert_eq!(displayed.chars().count(), 101);
+        assert!(displayed.ends_with('…'));
+    }
+
+    #[test]
     fn test_collect_image_alt_text() {
         let alt_text = |markdown: &str| {
             let events = parse_markdown_with_options(markdown, false, false, false).events;
@@ -8259,6 +8323,34 @@ mod tests {
         assert_eq!(
             cx.opened_url(),
             Some("https://example.com/image.png".to_string())
+        );
+    }
+
+    #[gpui::test]
+    fn test_missing_image_renders_fallback(cx: &mut TestAppContext) {
+        struct MissingImageView {
+            markdown: Entity<Markdown>,
+        }
+
+        impl Render for MissingImageView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    MarkdownElement::new(self.markdown.clone(), MarkdownStyle::default())
+                        .image_resolver(|_, _| None),
+                )
+            }
+        }
+
+        ensure_theme_initialized(cx);
+
+        let (_, cx) = cx.add_window_view(|_, cx| MissingImageView {
+            markdown: cx.new(|cx| Markdown::new("![alt text](missing.png)".into(), None, None, cx)),
+        });
+        cx.run_until_parked();
+
+        assert!(
+            cx.debug_bounds("markdown_image_fallback_0").is_some(),
+            "missing image should render the alt-text fallback"
         );
     }
 

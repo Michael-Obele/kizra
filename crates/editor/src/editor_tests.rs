@@ -51468,6 +51468,39 @@ async fn test_toggle_markdown_block_quote(cx: &mut TestAppContext) {
     "});
 }
 
+#[gpui::test]
+async fn test_insert_markdown_toc(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(markdown_lang()), cx));
+
+    cx.set_state(indoc! {"
+        # Alpha
+        ˇ
+        ## Beta
+
+        Gamma
+        -----
+
+        ## Beta
+    "});
+    cx.update_editor(|e, window, cx| e.insert_markdown_toc(&InsertMarkdownToc, window, cx));
+    cx.assert_editor_state(indoc! {"
+        # Alpha
+        - [Alpha](#alpha)
+          - [Beta](#beta)
+          - [Gamma](#gamma)
+          - [Beta](#beta-1)ˇ
+        ## Beta
+
+        Gamma
+        -----
+
+        ## Beta
+    "});
+}
+
 #[track_caller]
 fn assert_select_delimiters(around: bool, before: &str, after: &str, cx: &mut EditorTestContext) {
     let _state_context = cx.set_state(before);

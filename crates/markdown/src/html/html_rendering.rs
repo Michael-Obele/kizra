@@ -11,7 +11,7 @@ use crate::html::html_parser::{
     ParsedHtmlElement, ParsedHtmlList, ParsedHtmlListItemType, ParsedHtmlTable, ParsedHtmlTableRow,
     ParsedHtmlText,
 };
-use crate::{MarkdownElement, MarkdownElementBuilder};
+use crate::{MarkdownElement, MarkdownElementBuilder, image_fallback_element};
 
 pub(crate) struct HtmlSourceAllocator {
     source_range: Range<usize>,
@@ -465,6 +465,14 @@ impl MarkdownElement {
             .as_ref()
             .and_then(|resolve| resolve(image.dest_url.as_ref(), cx))
         else {
+            if self.image_resolver.is_some() && !image.dest_url.starts_with("data:") {
+                builder.push_image_child(image_fallback_element(
+                    image.dest_url.clone(),
+                    image.alt_text.clone(),
+                    true,
+                    image.source_range.start,
+                ));
+            }
             return;
         };
 

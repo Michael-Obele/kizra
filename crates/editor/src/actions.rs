@@ -419,6 +419,8 @@ actions!(
         /// Toggles a block quote (`> `) prefix on the selected lines (or the
         /// current line) while in Markdown files.
         ToggleBlockQuote,
+        /// Inserts a table of contents from the document headings.
+        InsertMarkdownToc,
     ]
 );
 

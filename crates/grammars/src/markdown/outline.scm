@@ -4,3 +4,6 @@
     (_) @context
     .
     (_) @name)) @item
+
+(setext_heading
+  (paragraph) @name) @item

@@ -79,7 +79,14 @@ upstream = "zed-industries/zed"
 "crates/zed_actions/src/lib.rs" = { owner = "ui", max_lines = 2, reason = "TogglePreviewLock action for the markdown preview lock." }
 "crates/markdown_preview/src/markdown_preview_settings.rs" = { owner = "ui", max_lines = 99, reason = "Runtime mapping for the VS Code markdown.preview settings (scroll sync, selection marker, double-click, links, breaks, linkify, front matter)." }
 "crates/settings_content/src/settings_content.rs" = { owner = "ui", max_lines = 60, reason = "MarkdownPreviewSettingsContent fields and FrontMatterMode enum for the VS Code markdown.preview settings." }
-"crates/markdown/src/markdown.rs" = { owner = "md", max_lines = 234, reason = "MarkdownOptions breaks/linkify/front-matter threading, parse-generation-tagged last prepainted layout for preview scroll sync, and link-open dedupe." }
+"crates/markdown/src/markdown.rs" = { owner = "md", max_lines = 334, reason = "MarkdownOptions breaks/linkify/front-matter threading, parse-generation-tagged last prepainted layout for preview scroll sync, link-open dedupe, missing-image alt-text fallback with decoded/truncated dest display, and image max-height bound." }
+"crates/markdown/src/html/html_rendering.rs" = { owner = "md", max_lines = 10, reason = "Missing HTML image alt-text fallback when the image resolver returns no source." }
+"crates/grammars/src/markdown/outline.scm" = { owner = "md", max_lines = 3, reason = "Setext headings in the document outline, mirroring the ATX item contract." }
+"crates/editor/src/actions.rs" = { owner = "md", max_lines = 2, reason = "InsertMarkdownToc action beside ToggleBlockQuote." }
+"crates/editor/src/element.rs" = { owner = "md", max_lines = 1, reason = "Register the InsertMarkdownToc action." }
+"crates/editor/src/markdown_actions.rs" = { owner = "md", max_lines = 642, reason = "InsertMarkdownToc action: heading collection (ATX/setext, front-matter/fence/indented-code aware, paragraph gathering, inline-formatting stripping with underscore-run pairing) and TOC line generation with preview-matching slug dedupe." }
+"crates/editor/src/editor_tests.rs" = { owner = "md", max_lines = 33, reason = "InsertMarkdownToc editor test." }
+"crates/language/src/buffer_tests.rs" = { owner = "md", max_lines = 30, reason = "Markdown outline test covering setext headings." }
 "crates/markdown/src/parser.rs" = { owner = "md", max_lines = 150, reason = "Conditional ENABLE_HARDBREAKS union, linkify guard, and opt-in front-matter stripping." }
 "crates/settings/src/vscode_import.rs" = { owner = "ui", max_lines = 89, reason = "Import VS Code markdown.preview.* settings into MarkdownPreviewSettingsContent." }
 "crates/zed/src/main.rs" = { owner = "ui", max_lines = 5, reason = "Product-facing Kizra strings." }
