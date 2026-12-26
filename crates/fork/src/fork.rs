@@ -11,6 +11,7 @@ pub mod checkpoints;
 pub mod config;
 pub mod copilotignore;
 pub mod custom_agents;
+pub mod extensions;
 pub mod markdown_preview;
 pub mod markdown_preview_css;
 pub mod new_thread_button;

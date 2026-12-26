@@ -34,8 +34,19 @@ const KNOWN_TOGGLE_KEYS: [&str; 15] = [
 /// at the next init and silently resurrect the feature.
 const STRING_MODE_KEYS: [&str; 2] = ["markdown_in_tab_mode", "vscode_extension_source"];
 
+/// String-list keys (JSON arrays of strings) in the fork config.
+///
+/// Like string modes, a corrupt-config repair drops these so the list fails
+/// closed instead of silently keeping stale entries (for the disabled
+/// extensions list that means extensions are re-enabled, never lost data
+/// beyond the list itself).
+const STRING_LIST_KEYS: [&str; 1] = ["vscode_extensions_disabled"];
+
 fn drop_string_mode_keys(object: &mut serde_json::Map<String, serde_json::Value>) {
     for key in STRING_MODE_KEYS {
+        object.remove(key);
+    }
+    for key in STRING_LIST_KEYS {
         object.remove(key);
     }
 }
@@ -294,6 +305,89 @@ pub fn set_string_and_bool(
         value,
     );
     write_merged_config(existing.as_deref(), merged)
+}
+
+/// Reads a persisted string-list setting, returning an empty list when absent,
+/// wrong-typed, or corrupt (a lost disabled-extensions list re-enables those
+/// extensions rather than hiding them).
+pub fn get_string_list(key: &str, _cx: &gpui::App) -> Vec<String> {
+    let path = config_file_path();
+    match read_regular_config(&path) {
+        Ok(Some(contents)) => parse_string_list(&contents, key),
+        Ok(None) => Vec::new(),
+        Err(error) => {
+            log::warn!("kizra-fork: failed to read {}: {error}", path.display());
+            Vec::new()
+        }
+    }
+}
+
+/// Writes a persisted string-list setting atomically, preserving other keys.
+pub fn set_string_list(key: &str, values: &[String], _cx: &mut gpui::App) -> bool {
+    let Some(existing) = read_existing_config() else {
+        return false;
+    };
+    let merged = merge_string_list_or_repair(existing.as_deref().unwrap_or("{}"), key, values);
+    write_merged_config(existing.as_deref(), merged)
+}
+
+pub(crate) fn parse_string_list(contents: &str, key: &str) -> Vec<String> {
+    let value: serde_json::Value = match serde_json::from_str(contents) {
+        Ok(value) => value,
+        Err(error) => {
+            log::warn!("kizra-fork: invalid {FORK_CONFIG_FILE}: {error}");
+            return Vec::new();
+        }
+    };
+    let Some(object) = value.as_object() else {
+        log::warn!("kizra-fork: invalid {FORK_CONFIG_FILE}: expected a JSON object");
+        return Vec::new();
+    };
+    let Some(values) = object.get(key) else {
+        return Vec::new();
+    };
+    let Some(items) = values.as_array() else {
+        log::warn!("kizra-fork: invalid {FORK_CONFIG_FILE}: expected an array of strings");
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| item.as_str())
+        .filter(|text| !text.is_empty() && text.chars().count() <= 256)
+        .take(500)
+        .map(|text| text.to_lowercase())
+        .collect()
+}
+
+pub(crate) fn merge_string_list_or_repair(
+    existing: &str,
+    key: &str,
+    values: &[String],
+) -> Option<(String, bool)> {
+    let array = serde_json::Value::Array(
+        values
+            .iter()
+            .map(|value| serde_json::Value::String(value.clone()))
+            .collect(),
+    );
+    if let Some(mut object) = parse_valid_object(existing) {
+        object.insert(key.to_string(), array);
+        return serde_json::to_string_pretty(&object)
+            .ok()
+            .map(|contents| (contents, false));
+    }
+    let mut object = serde_json::from_str::<serde_json::Value>(existing)
+        .ok()
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    for known in KNOWN_TOGGLE_KEYS {
+        object.insert(known.to_string(), serde_json::Value::Bool(false));
+    }
+    drop_string_mode_keys(&mut object);
+    object.insert(key.to_string(), array);
+    serde_json::to_string_pretty(&serde_json::Value::Object(object))
+        .ok()
+        .map(|contents| (contents, true))
 }
 
 pub(crate) fn parse_string(contents: &str, key: &str) -> Option<String> {
@@ -726,6 +820,56 @@ mod tests {
         );
         assert_eq!(parse_string(&contents, "markdown_in_tab_mode"), None);
         assert!(parse_bool(&contents, "vscode_extensions_enabled"));
+        assert!(!parse_bool(&contents, "chat_sticky_scroll_enabled"));
+    }
+
+    #[test]
+    fn test_parse_string_list_round_trips_and_missing_is_empty() {
+        assert!(parse_string_list("{}", "disabled").is_empty());
+        assert!(parse_string_list(r#"{"other": []}"#, "disabled").is_empty());
+        let (contents, repaired) =
+            merge_string_list_or_repair(r#"{"other": 7}"#, "disabled", &["a.b".to_string()])
+                .expect("valid merge");
+        assert!(!repaired);
+        assert_eq!(parse_string_list(&contents, "disabled"), ["a.b"]);
+        let value: serde_json::Value = serde_json::from_str(&contents).expect("merged JSON");
+        assert_eq!(value["other"], 7);
+    }
+
+    #[test]
+    fn test_parse_string_list_wrong_type_and_corrupt_are_empty() {
+        assert!(parse_string_list("not json", "disabled").is_empty());
+        assert!(parse_string_list("[]", "disabled").is_empty());
+        assert!(parse_string_list(r#"{"disabled": "a.b"}"#, "disabled").is_empty());
+        assert!(parse_string_list(r#"{"disabled": [1, true]}"#, "disabled").is_empty());
+        assert_eq!(
+            parse_string_list(r#"{"disabled": ["a.b", 3, "c.d"]}"#, "disabled"),
+            ["a.b", "c.d"]
+        );
+    }
+
+    #[test]
+    fn test_repair_drops_string_list_keys_except_the_written_one() {
+        let corrupt =
+            r#"{"permissions_presets_enabled": "no", "vscode_extensions_disabled": ["a.b"]}"#;
+        // Bool repair: the disabled list fails closed (extensions re-enable).
+        let (contents, repaired) =
+            merge_bool_or_repair(corrupt, "chat_sticky_scroll_enabled", true)
+                .expect("repair produces JSON");
+        assert!(repaired);
+        assert!(parse_string_list(&contents, "vscode_extensions_disabled").is_empty());
+        // List repair writing the list keeps only the new list.
+        let (contents, repaired) = merge_string_list_or_repair(
+            corrupt,
+            "vscode_extensions_disabled",
+            &["x.y".to_string()],
+        )
+        .expect("repair produces JSON");
+        assert!(repaired);
+        assert_eq!(
+            parse_string_list(&contents, "vscode_extensions_disabled"),
+            ["x.y"]
+        );
         assert!(!parse_bool(&contents, "chat_sticky_scroll_enabled"));
     }
 }

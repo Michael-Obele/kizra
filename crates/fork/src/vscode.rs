@@ -22,6 +22,7 @@ use crate::config;
 
 const ENABLED_KEY: &str = "vscode_extensions_enabled";
 const SOURCE_KEY: &str = "vscode_extension_source";
+pub(crate) const DISABLED_EXTENSIONS_KEY: &str = "vscode_extensions_disabled";
 const HOST_SCRIPT: &str = include_str!("vscode_host.js");
 const HOST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_MATCHES: usize = 50;
@@ -72,12 +73,12 @@ struct VsCodeCatalog {
 impl Global for VsCodeCatalog {}
 
 #[derive(Clone)]
-struct VsCodeExtension {
-    id: String,
-    display_name: String,
-    version: Option<String>,
-    dir: PathBuf,
-    commands: Vec<VsCodeCommand>,
+pub(crate) struct VsCodeExtension {
+    pub(crate) id: String,
+    pub(crate) display_name: String,
+    pub(crate) version: Option<String>,
+    pub(crate) dir: PathBuf,
+    pub(crate) commands: Vec<VsCodeCommand>,
 }
 
 #[derive(Clone)]
@@ -213,7 +214,7 @@ pub fn set_extension_source(source: &str, cx: &mut App) -> bool {
     true
 }
 
-fn extension_roots() -> Vec<PathBuf> {
+pub(crate) fn extension_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(env_roots) = std::env::var_os("KIZRA_VSCODE_EXTENSIONS_DIR") {
         for path in std::env::split_paths(&env_roots) {
@@ -249,7 +250,7 @@ fn extension_roots() -> Vec<PathBuf> {
     roots
 }
 
-fn discover_extensions() -> Vec<VsCodeExtension> {
+pub(crate) fn discover_extensions() -> Vec<VsCodeExtension> {
     discover_extensions_from(&extension_roots())
 }
 
@@ -281,7 +282,7 @@ fn is_bidi_control(ch: char) -> bool {
     )
 }
 
-fn sanitize_label(text: &str, max_chars: usize) -> String {
+pub(crate) fn sanitize_label(text: &str, max_chars: usize) -> String {
     text.chars()
         .filter(|ch| {
             !ch.is_control()
@@ -489,9 +490,24 @@ fn version_is_newer(candidate: Option<&str>, existing: Option<&str>) -> bool {
     }
 }
 
+/// Marks the command catalog stale so the next palette query re-discovers
+/// extensions (used after enable/disable/uninstall/install changes).
+pub fn invalidate_catalog(cx: &mut App) {
+    if cx.try_global::<VsCodeCatalog>().is_some() {
+        cx.global_mut::<VsCodeCatalog>().loaded = false;
+    }
+}
+
 fn ensure_catalog_loaded(cx: &mut App) {
     if !cx.global::<VsCodeCatalog>().loaded {
-        let extensions = discover_extensions();
+        let mut extensions = discover_extensions();
+        let disabled: std::collections::HashSet<String> =
+            config::get_string_list(DISABLED_EXTENSIONS_KEY, cx)
+                .into_iter()
+                .collect();
+        if !disabled.is_empty() {
+            extensions.retain(|extension| !disabled.contains(&extension.id));
+        }
         log::info!(
             "kizra-fork: discovered {} VS Code extensions",
             extensions.len()

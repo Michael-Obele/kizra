@@ -3,9 +3,9 @@
 use gpui::App;
 
 use crate::{
-    chat_participants, chat_sticky, checkpoints, copilotignore, custom_agents, markdown_preview,
-    markdown_preview_css, new_thread_button, permissions, prompt_files, skills_dirs, slash_prompts,
-    vscode, vscode_import,
+    chat_participants, chat_sticky, checkpoints, copilotignore, custom_agents, extensions,
+    markdown_preview, markdown_preview_css, new_thread_button, permissions, prompt_files,
+    skills_dirs, slash_prompts, vscode, vscode_import,
 };
 
 /// One selectable option in a segmented settings row.
@@ -165,12 +165,28 @@ macro_rules! binary_option_fns {
 
 binary_option_fns!(new_thread_current, new_thread_set_option, new_thread_button);
 binary_option_fns!(chat_sticky_current, chat_sticky_set_option, chat_sticky);
-binary_option_fns!(slash_prompts_current, slash_prompts_set_option, slash_prompts);
+binary_option_fns!(
+    slash_prompts_current,
+    slash_prompts_set_option,
+    slash_prompts
+);
 binary_option_fns!(prompt_files_current, prompt_files_set_option, prompt_files);
-binary_option_fns!(copilotignore_current, copilotignore_set_option, copilotignore);
+binary_option_fns!(
+    copilotignore_current,
+    copilotignore_set_option,
+    copilotignore
+);
 binary_option_fns!(skills_dirs_current, skills_dirs_set_option, skills_dirs);
-binary_option_fns!(vscode_import_current, vscode_import_set_option, vscode_import);
-binary_option_fns!(custom_agents_current, custom_agents_set_option, custom_agents);
+binary_option_fns!(
+    vscode_import_current,
+    vscode_import_set_option,
+    vscode_import
+);
+binary_option_fns!(
+    custom_agents_current,
+    custom_agents_set_option,
+    custom_agents
+);
 binary_option_fns!(
     chat_participants_current,
     chat_participants_set_option,
@@ -391,6 +407,45 @@ const FEATURES: [Feature; 15] = [
         set_option: checkpoints_set_option,
     },
 ];
+
+/// One installed VS Code extension as shown on the Extensions settings page.
+///
+/// Extension ids are runtime data (not `&'static str` like feature rows), so
+/// the settings UI keeps its own owned row type for these.
+#[derive(Clone, Debug)]
+pub struct ExtensionRowData {
+    pub name: String,
+    pub id: String,
+    pub version: Option<String>,
+    pub managed: bool,
+    pub enabled: bool,
+    pub description: String,
+}
+
+/// Lists installed VS Code extensions for the Extensions settings page.
+pub fn extension_rows(cx: &App) -> Vec<ExtensionRowData> {
+    extensions::installed_extensions(cx)
+        .into_iter()
+        .map(|extension| ExtensionRowData {
+            description: extension.dir.to_string_lossy().into_owned(),
+            name: extension.display_name,
+            id: extension.id,
+            version: extension.version,
+            managed: extension.managed,
+            enabled: extension.enabled,
+        })
+        .collect()
+}
+
+/// Enables or disables one installed extension.
+pub fn set_extension_enabled(id: &str, enabled_value: bool, cx: &mut App) -> bool {
+    extensions::set_enabled(id, enabled_value, cx)
+}
+
+/// Uninstalls a Kizra-managed extension (refuses external ones).
+pub fn uninstall_extension(id: &str, cx: &mut App) -> Result<(), String> {
+    extensions::uninstall(id, cx).map(|_| ())
+}
 
 pub fn rows(cx: &App) -> Vec<SettingsRow> {
     FEATURES

@@ -9528,9 +9528,13 @@ name = "kizra_fork"
 version = "0.1.0"
 dependencies = [
  "agent_settings",
+ "anyhow",
+ "async_zip",
  "command_palette_hooks",
  "fs",
+ "futures",
  "gpui",
+ "http_client",
  "libc",
  "log",
  "markdown",
@@ -9541,6 +9545,7 @@ dependencies = [
  "serde",
  "serde_json",
  "settings",
+ "sha2",
  "smol",
  "ui",
  "util",

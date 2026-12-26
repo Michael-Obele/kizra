@@ -1,4 +1,5 @@
 mod components;
+mod kizra_extension_search;
 mod page_data;
 pub mod pages;
 
@@ -1063,6 +1064,17 @@ pub struct SettingsWindow {
     /// mouse, where `focus_visible` styling would otherwise be suppressed).
     pub(crate) external_agent_add_focus_handle: FocusHandle,
     skill_creator_page: Option<(Entity<pages::SkillCreatorPage>, Subscription)>,
+    /// Open VSX search overlay for the Kizra Extensions page. The settings
+    /// window has no workspace modal layer, so the overlay is rendered by
+    /// `SettingsWindow` itself (see `kizra_extension_search`).
+    kizra_extension_search: Option<Entity<crate::kizra_extension_search::ExtensionSearchModal>>,
+    kizra_extension_search_open: bool,
+    /// Set by Extensions-page actions that change the installed set; the
+    /// `ActionLink` render listener then rebuilds all pages (which needs a
+    /// `Context` the `on_click` callback signature does not carry).
+    kizra_extensions_rebuild_pending: bool,
+    /// Page title to navigate to after an `ActionLink` click (same reason).
+    kizra_pending_nav_page: Option<&'static str>,
 }
 
 struct SearchDocument {
@@ -1447,6 +1459,61 @@ impl SettingsPageItem {
                                 let on_click = action_link.on_click.clone();
                                 cx.listener(move |this, _, window, cx| {
                                     on_click(this, window, cx);
+                                    // Kizra Extensions-page actions defer work
+                                    // that needs a Window/Context to here:
+                                    // structural page rebuilds, page
+                                    // navigation, and opening the search
+                                    // overlay (entity creation).
+                                    if this.kizra_extensions_rebuild_pending {
+                                        this.kizra_extensions_rebuild_pending = false;
+                                        this.rebuild_pages(window, cx);
+                                    }
+                                    if let Some(page_title) =
+                                        this.kizra_pending_nav_page.take()
+                                    {
+                                        let entry_index = this
+                                            .navbar_entries
+                                            .iter()
+                                            .position(|entry| {
+                                                entry.is_root
+                                                    && this.pages[entry.page_index].title
+                                                        == page_title
+                                            });
+                                        if let Some(entry_index) = entry_index {
+                                            this.open_and_scroll_to_navbar_entry(
+                                                entry_index,
+                                                None,
+                                                false,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                    if this.kizra_extension_search_open
+                                        && this.kizra_extension_search.is_none()
+                                    {
+                                        let settings_window = cx.weak_entity();
+                                        let modal = cx.new(|cx| {
+                                            crate::kizra_extension_search::ExtensionSearchModal::new(
+                                                window,
+                                                cx,
+                                                settings_window,
+                                            )
+                                        });
+                                        cx.subscribe_in(
+                                            &modal,
+                                            window,
+                                            |this, _, _: &gpui::DismissEvent, window, cx| {
+                                                this.kizra_extension_search = None;
+                                                this.kizra_extension_search_open = false;
+                                                this.focus_handle.focus(window, cx);
+                                                cx.notify();
+                                            },
+                                        )
+                                        .detach();
+                                        this.kizra_extension_search = Some(modal);
+                                    }
+                                    cx.notify();
                                 })
                             }),
                         ),
@@ -1525,7 +1592,8 @@ impl SettingsPageItem {
                                 .gap_1()
                                 .children(row.options.iter().map(|option| {
                                     let is_selected = option.id == row.selected;
-                                    let row_id = row.id;
+                                    let row_id = row.id.clone();
+                                    let on_select = row.on_select.clone();
                                     let option_id = option.id;
                                     Button::new(
                                         (row_id.into(), option_id.into()),
@@ -1546,12 +1614,16 @@ impl SettingsPageItem {
                                         format!("{}: {}", row.title, option.label)
                                     })
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        if !kizra_fork::settings_page::set_option(
-                                            row_id, option_id, cx,
-                                        ) {
+                                        let selected = match &on_select {
+                                            Some(on_select) => on_select(option_id, cx),
+                                            None => kizra_fork::settings_page::set_option(
+                                                &row_id, option_id, cx,
+                                            ),
+                                        };
+                                        if !selected {
                                             return;
                                         }
-                                        refresh_kizra_page_items(this, cx);
+                                        refresh_kizra_pages(this, window, cx);
                                         // Preset applies write the settings file
                                         // asynchronously, so the selected segment
                                         // can still read stale on this frame.
@@ -1565,7 +1637,7 @@ impl SettingsPageItem {
                                                 return;
                                             };
                                             settings_window.update(cx, |this, window, cx| {
-                                                refresh_kizra_page_items(this, cx);
+                                                refresh_kizra_pages(this, window, cx);
                                                 cx.notify();
                                                 let weak = cx.weak_entity();
                                                 window.on_next_frame(move |window, cx| {
@@ -1576,8 +1648,8 @@ impl SettingsPageItem {
                                                     };
                                                     settings_window.update(
                                                         cx,
-                                                        |this, _, cx| {
-                                                            refresh_kizra_page_items(this, cx);
+                                                        |this, window, cx| {
+                                                            refresh_kizra_pages(this, window, cx);
                                                             cx.notify();
                                                         },
                                                     );
@@ -1907,12 +1979,18 @@ impl PartialEq for ActionLink {
 /// A Kizra settings row rendered as segmented option buttons.
 #[derive(Clone)]
 struct KizraOptionRow {
-    id: &'static str,
+    // Owned: feature rows use static ids, but Extensions-page rows use
+    // runtime extension ids.
+    id: SharedString,
     title: SharedString,
     description: Option<SharedString>,
     options: Vec<kizra_fork::settings_page::SettingsOption>,
     selected: &'static str,
     files: FileMask,
+    /// Per-row selection handler for rows that are not registry features
+    /// (Extensions page). `None` routes to
+    /// `kizra_fork::settings_page::set_option` by row id.
+    on_select: Option<Arc<dyn Fn(&str, &mut App) -> bool + Send + Sync>>,
     /// Container focus handle used to clamp arrow-key focus movement to
     /// this row. Preserved across page rebuilds by
     /// `refresh_kizra_page_items`; excluded from `PartialEq` (identity, not
@@ -2060,7 +2138,7 @@ impl SettingsWindow {
             // Kizra segmented rows snapshot fork state at build time (e.g. the
             // active permission preset); rebuild them when settings change so
             // an async preset write is reflected once it lands.
-            refresh_kizra_page_items(this, cx);
+            refresh_kizra_pages(this, window, cx);
 
             cx.notify();
         })
@@ -2275,6 +2353,10 @@ impl SettingsWindow {
             custom_agent_form: None,
             external_agent_add_focus_handle: cx.focus_handle(),
             skill_creator_page: None,
+            kizra_extension_search: None,
+            kizra_extension_search_open: false,
+            kizra_extensions_rebuild_pending: false,
+            kizra_pending_nav_page: None,
         };
 
         this.fetch_files(window, cx);
@@ -2818,6 +2900,7 @@ impl SettingsWindow {
         if self.pages.is_empty() {
             self.pages = page_data::settings_data(cx);
             self.pages.push(kizra_settings_page(cx));
+            self.pages.push(kizra_extensions_page(cx));
             self.build_navbar(cx);
             self.setup_navbar_focus_subscriptions(window, cx);
             self.build_content_handles(window, cx);
@@ -4887,6 +4970,7 @@ impl Render for SettingsWindow {
 
         client_side_decorations(
             v_flex()
+                .relative()
                 .text_color(cx.theme().colors().text)
                 .size_full()
                 .children(self.title_bar.clone())
@@ -4963,7 +5047,30 @@ impl Render for SettingsWindow {
                         })
                         .child(self.render_nav(window, cx))
                         .child(self.render_page(window, cx)),
-                ),
+                )
+                .when_some(self.kizra_extension_search.clone(), |this, modal| {
+                    let mut background = cx.theme().colors().elevated_surface_background;
+                    background.fade_out(0.2);
+                    let backdrop_modal = modal.clone();
+                    this.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .occlude()
+                            .bg(background)
+                            .flex()
+                            .items_start()
+                            .justify_center()
+                            .pt_20()
+                            .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
+                                backdrop_modal
+                                    .update(cx, |_, cx| cx.emit(gpui::DismissEvent))
+                                    .ok();
+                                cx.stop_propagation();
+                            })
+                            .child(modal),
+                    )
+                }),
             window,
             cx,
         )
@@ -4973,27 +5080,73 @@ impl Render for SettingsWindow {
 /// Regenerates the Kizra page items from live fork state, in place.
 ///
 /// Item count/order are static, so filter-table indices stay aligned.
-fn refresh_kizra_page_items(settings_window: &mut SettingsWindow, cx: &App) {
+fn refresh_kizra_page_items(
+    settings_window: &mut SettingsWindow,
+    window: &mut Window,
+    cx: &mut Context<SettingsWindow>,
+) {
+    refresh_kizra_page_items_titled(settings_window, window, cx, "Kizra", kizra_settings_page);
+}
+
+fn refresh_extensions_page_items(
+    settings_window: &mut SettingsWindow,
+    window: &mut Window,
+    cx: &mut Context<SettingsWindow>,
+) {
+    refresh_kizra_page_items_titled(
+        settings_window,
+        window,
+        cx,
+        "Extensions",
+        kizra_extensions_page,
+    );
+}
+
+/// Refreshes both Kizra-owned pages (feature toggles can change the
+/// Extensions page gating, and vice versa).
+fn refresh_kizra_pages(
+    settings_window: &mut SettingsWindow,
+    window: &mut Window,
+    cx: &mut Context<SettingsWindow>,
+) {
+    refresh_kizra_page_items(settings_window, window, cx);
+    refresh_extensions_page_items(settings_window, window, cx);
+}
+
+fn refresh_kizra_page_items_titled(
+    settings_window: &mut SettingsWindow,
+    window: &mut Window,
+    cx: &mut Context<SettingsWindow>,
+    title: &'static str,
+    build_page: fn(&App) -> SettingsPage,
+) {
     let Some(page_index) = settings_window
         .pages
         .iter()
-        .position(|page| page.title == "Kizra")
+        .position(|page| page.title == title)
     else {
         return;
     };
     // Preserve per-row container focus handles across the rebuild so keyboard
     // focus inside a row survives activation and settings-store refreshes.
-    let mut focus_handles: std::collections::HashMap<&'static str, Option<FocusHandle>> =
+    let mut focus_handles: std::collections::HashMap<SharedString, Option<FocusHandle>> =
         std::collections::HashMap::new();
     for item in settings_window.pages[page_index].items.iter() {
         if let SettingsPageItem::KizraOptions(row) = item {
-            focus_handles.insert(row.id, row.focus_handle.clone());
+            focus_handles.insert(row.id.clone(), row.focus_handle.clone());
         }
     }
-    let mut fresh_items = kizra_settings_page(cx).items;
+    let mut fresh_items = build_page(cx).items;
+    if fresh_items.len() != settings_window.pages[page_index].items.len() {
+        // The Extensions page item count changes with the installed set;
+        // filter-table indices would misalign, so fall through to the
+        // same full rebuild the install/uninstall links use.
+        settings_window.rebuild_pages(window, cx);
+        return;
+    }
     for item in fresh_items.iter_mut() {
         if let SettingsPageItem::KizraOptions(row) = item
-            && let Some(focus_handle) = focus_handles.get(row.id)
+            && let Some(focus_handle) = focus_handles.get(&row.id)
         {
             row.focus_handle = focus_handle.clone();
         }
@@ -5001,16 +5154,41 @@ fn refresh_kizra_page_items(settings_window: &mut SettingsWindow, cx: &App) {
     settings_window.pages[page_index].items = fresh_items;
 }
 
+/// Rebuilds all settings pages and closes the extension search overlay.
+/// Used by async install completions that run outside the settings window
+/// entity (search modal, `.vsix` picker).
+pub(crate) fn rebuild_extensions_page(cx: &mut App) {
+    // Install completions land here from async tasks without a `&mut App`
+    // at the backend call site; invalidate here so the palette catalog
+    // and the Installed list both re-discover on next use.
+    kizra_fork::vscode::invalidate_catalog(cx);
+    let Some(existing_window) = cx
+        .windows()
+        .into_iter()
+        .find_map(|window| window.downcast::<SettingsWindow>())
+    else {
+        return;
+    };
+    existing_window
+        .update(cx, |settings_window, window, cx| {
+            settings_window.kizra_extension_search = None;
+            settings_window.kizra_extension_search_open = false;
+            settings_window.rebuild_pages(window, cx);
+        })
+        .ok();
+}
+
 fn kizra_settings_page(cx: &App) -> SettingsPage {
     let mut items = vec![SettingsPageItem::SectionHeader("Kizra Additions")];
     for row in kizra_fork::settings_page::rows(cx) {
         items.push(SettingsPageItem::KizraOptions(KizraOptionRow {
-            id: row.id,
+            id: row.id.into(),
             title: row.title.into(),
             description: Some(row.description.into()),
             options: row.options.to_vec(),
             selected: row.selected,
             files: USER,
+            on_select: None,
             focus_handle: Some(cx.focus_handle()),
         }));
     }
@@ -5018,6 +5196,222 @@ fn kizra_settings_page(cx: &App) -> SettingsPage {
         title: "Kizra",
         items: items.into_boxed_slice(),
     }
+}
+
+const EXTENSION_ENABLED_OPTIONS: &[kizra_fork::settings_page::SettingsOption] = &[
+    kizra_fork::settings_page::SettingsOption {
+        id: "enabled",
+        label: "Enabled",
+        disabled: false,
+    },
+    kizra_fork::settings_page::SettingsOption {
+        id: "disabled",
+        label: "Disabled",
+        disabled: false,
+    },
+];
+
+const EXTENSION_EXTERNAL_OPTIONS: &[kizra_fork::settings_page::SettingsOption] =
+    &[kizra_fork::settings_page::SettingsOption {
+        id: "external",
+        label: "External",
+        disabled: true,
+    }];
+
+fn kizra_extensions_page(cx: &App) -> SettingsPage {
+    let mut items = vec![SettingsPageItem::SectionHeader("Installed")];
+    for row in kizra_fork::settings_page::extension_rows(cx) {
+        let version_suffix = row
+            .version
+            .as_deref()
+            .map(|version| format!(" ({version})"))
+            .unwrap_or_default();
+        let (options, selected, on_select) = if row.managed {
+            let extension_id = row.id.clone();
+            (
+                EXTENSION_ENABLED_OPTIONS.to_vec(),
+                if row.enabled { "enabled" } else { "disabled" },
+                Some(Arc::new(move |option_id: &str, cx: &mut App| {
+                    kizra_fork::settings_page::set_extension_enabled(
+                        &extension_id,
+                        option_id == "enabled",
+                        cx,
+                    )
+                })
+                    as Arc<dyn Fn(&str, &mut App) -> bool + Send + Sync>),
+            )
+        } else {
+            (EXTENSION_EXTERNAL_OPTIONS.to_vec(), "external", None)
+        };
+        let description = if row.managed {
+            format!("{}{}", row.id, version_suffix)
+        } else {
+            format!(
+                "{}{} — Managed by VS Code, read-only in Kizra",
+                row.id, version_suffix
+            )
+        };
+        items.push(SettingsPageItem::KizraOptions(KizraOptionRow {
+            id: row.id.into(),
+            title: row.name.into(),
+            description: Some(description.into()),
+            options,
+            selected,
+            files: USER,
+            on_select,
+            focus_handle: Some(cx.focus_handle()),
+        }));
+        if row.managed {
+            let extension_id = row.id.clone();
+            let display_name = row.name.clone();
+            items.push(SettingsPageItem::ActionLink(ActionLink {
+                title: format!("Uninstall {display_name}").into(),
+                description: Some(row.description.clone().into()),
+                button_text: "Uninstall".into(),
+                files: USER,
+                on_click: Arc::new(move |this, _window, cx| {
+                    match kizra_fork::settings_page::uninstall_extension(&extension_id, cx) {
+                        Ok(()) => {
+                            log::info!("kizra-fork: uninstalled extension {extension_id}");
+                            this.kizra_extensions_rebuild_pending = true;
+                        }
+                        Err(error) => {
+                            log::warn!("kizra-fork: failed to uninstall {extension_id}: {error}");
+                        }
+                    }
+                }),
+            }));
+        }
+    }
+
+    items.push(SettingsPageItem::SectionHeader("Discover"));
+    match kizra_fork::vscode::extension_source(cx) {
+        "openvsx" => {
+            items.push(SettingsPageItem::ActionLink(ActionLink {
+                title: "Search Open VSX…".into(),
+                description: Some(
+                    "Extensions from open-vsx.org (the Microsoft Marketplace is not supported)."
+                        .into(),
+                ),
+                button_text: "Search".into(),
+                files: USER,
+                on_click: Arc::new(|this, _window, _cx| {
+                    this.kizra_extension_search_open = true;
+                }),
+            }));
+            items.push(install_vsix_action_link());
+        }
+        "local" => {
+            items.push(SettingsPageItem::ActionLink(ActionLink {
+                title: "Open VSX search is off".into(),
+                description: Some(
+                    "The VS Code Extension Host is set to Local only. Switch to Local + Open VSX on the Kizra page to search."
+                        .into(),
+                ),
+                button_text: "Open Kizra page".into(),
+                files: USER,
+                on_click: Arc::new(|this, _window, _cx| {
+                    this.kizra_pending_nav_page = Some("Kizra");
+                }),
+            }));
+            // Installing from a local file does not need network access, so
+            // it stays available in Local-only mode.
+            items.push(install_vsix_action_link());
+        }
+        _ => {
+            items.push(SettingsPageItem::ActionLink(ActionLink {
+                title: "Extension discovery is off".into(),
+                description: Some(
+                    "Turn on the VS Code Extension Host (Local + Open VSX) on the Kizra page to search and install."
+                        .into(),
+                ),
+                button_text: "Open Kizra page".into(),
+                files: USER,
+                on_click: Arc::new(|this, _window, _cx| {
+                    this.kizra_pending_nav_page = Some("Kizra");
+                }),
+            }));
+        }
+    }
+
+    SettingsPage {
+        title: "Extensions",
+        items: items.into_boxed_slice(),
+    }
+}
+
+fn install_vsix_action_link() -> SettingsPageItem {
+    SettingsPageItem::ActionLink(ActionLink {
+        title: "Install from .vsix file…".into(),
+        description: Some("Install an extension package from disk.".into()),
+        button_text: "Install".into(),
+        files: USER,
+        on_click: Arc::new(|_this, window, cx| {
+            let paths_receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some("Install VS Code Extension".into()),
+            });
+            window
+                .spawn(cx, async move |async_cx| -> anyhow::Result<()> {
+                    let path = match paths_receiver.await {
+                        Ok(Ok(Some(mut paths))) if !paths.is_empty() => paths.remove(0),
+                        _ => return Ok(()),
+                    };
+                    let is_vsix = path
+                        .extension()
+                        .and_then(|extension| extension.to_str())
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("vsix"));
+                    if !is_vsix {
+                        log::warn!("kizra-fork: {} is not a .vsix file", path.display());
+                        return Ok(());
+                    }
+                    // `AsyncWindowContext` derefs only to `AsyncApp`, not
+                    // to `App`, so extract the source + executor first.
+                    let extracted = async_cx.update(|_, app| {
+                        (
+                            kizra_fork::vscode::extension_source(app).to_string(),
+                            app.background_executor().clone(),
+                        )
+                    });
+                    match extracted {
+                        Ok((source, executor)) => {
+                            match kizra_fork::extensions::install_local_vsix_with(
+                                &path,
+                                &source,
+                                &executor,
+                            )
+                            .await
+                            {
+                                Ok(manifest) => {
+                                    log::info!(
+                                        "kizra-fork: installed extension {} ({})",
+                                        manifest.id,
+                                        manifest.dir.display()
+                                    );
+                                }
+                                Err(error) => {
+                                    log::warn!(
+                                        "kizra-fork: failed to install {}: {error}",
+                                        path.display()
+                                    );
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            log::warn!(
+                                "kizra-fork: failed to install {}: {error}",
+                                path.display()
+                            );
+                        }
+                    }
+                    async_cx.update(|cx| rebuild_extensions_page(cx));
+                    Ok(())
+                })
+                .detach_and_log_err(cx);
+        }),
+    })
 }
 
 pub(crate) fn all_projects(
@@ -5935,6 +6329,10 @@ pub mod test {
             custom_agent_form: None,
             external_agent_add_focus_handle: cx.focus_handle(),
             skill_creator_page: None,
+            kizra_extension_search: None,
+            kizra_extension_search_open: false,
+            kizra_extensions_rebuild_pending: false,
+            kizra_pending_nav_page: None,
         };
 
         settings_window.build_filter_table();
@@ -8042,7 +8440,7 @@ pub mod test {
 
     fn test_kizra_options(title: &'static str, selected: &'static str) -> SettingsPageItem {
         SettingsPageItem::KizraOptions(KizraOptionRow {
-            id: "test_kizra_row",
+            id: SharedString::from("test_kizra_row"),
             title: SharedString::from(title),
             description: Some(SharedString::from("A Kizra test row.")),
             options: vec![
@@ -8069,6 +8467,7 @@ pub mod test {
             ],
             selected,
             files: USER,
+            on_select: None,
             focus_handle: None,
         })
     }
