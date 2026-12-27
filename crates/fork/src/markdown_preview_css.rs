@@ -1815,8 +1815,8 @@ mod tests {
         gpui::rgba(hex).into()
     }
 
-    fn px_length(value: f32) -> Length {
-        Length::Definite(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(value))))
+    fn px_length(value: f32) -> AbsoluteLength {
+        AbsoluteLength::Pixels(px(value))
     }
 
     #[test]
