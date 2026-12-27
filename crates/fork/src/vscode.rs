@@ -11,7 +11,7 @@ use command_palette_hooks::{
     CommandInterceptItem, CommandInterceptResult, GlobalCommandPaletteInterceptor,
 };
 use editor::Editor;
-use gpui::{Action, AnyWindowHandle, App, AppContext as _, Global, Task, WeakEntity};
+use gpui::{Action, AnyWindowHandle, App, AppContext as _, Entity, Global, Task, WeakEntity};
 use language::{File as _, LocalFile as _};
 use project::ProjectPath;
 use schemars::JsonSchema;
