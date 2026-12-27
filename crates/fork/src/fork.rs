@@ -23,6 +23,7 @@ pub mod skills_dirs;
 pub mod slash_prompts;
 pub mod vscode;
 pub mod vscode_import;
+pub mod zoom;
 
 pub use about::about_close_button;
 pub use permissions::permissions_button;
@@ -53,4 +54,5 @@ pub fn init(cx: &mut App) {
     vscode_import::init(cx);
     custom_agents::init(cx);
     fonts::init(cx);
+    zoom::init(cx);
 }
