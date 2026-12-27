@@ -215,6 +215,44 @@ binary_option_fns!(checkpoints_current, checkpoints_set_option, checkpoints);
 binary_option_fns!(fonts_current, fonts_set_option, fonts);
 binary_option_fns!(app_zoom_current, app_zoom_set_option, zoom);
 
+const ZOOM_SCOPE_OPTIONS: &[SettingsOption] = &[
+    SettingsOption {
+        id: "surface",
+        label: "Surface",
+        disabled: false,
+    },
+    SettingsOption {
+        id: "global",
+        label: "Global",
+        disabled: false,
+    },
+];
+
+// The bool arms only satisfy `Feature`; they map surface to enabled and
+// global to disabled. The segmented options are the real control.
+fn zoom_scope_enabled(cx: &App) -> bool {
+    zoom::scope(cx) == zoom::ZoomScope::Surface
+}
+
+fn zoom_scope_set_enabled(enabled: bool, cx: &mut App) -> bool {
+    zoom::set_scope(
+        if enabled {
+            zoom::ZoomScope::Surface
+        } else {
+            zoom::ZoomScope::Global
+        },
+        cx,
+    )
+}
+
+fn zoom_scope_current(cx: &App) -> &'static str {
+    zoom::scope(cx).option_id()
+}
+
+fn zoom_scope_set_option(option_id: &str, cx: &mut App) -> bool {
+    zoom::set_scope_option(option_id, cx)
+}
+
 fn permissions_current(cx: &App) -> &'static str {
     permissions::option_id_for_preset(
         permissions::presets_enabled(cx),
@@ -316,13 +354,68 @@ fn file_nesting_set_enabled(enabled: bool, cx: &mut App) -> bool {
 }
 
 fn file_nesting_current(cx: &App) -> &'static str {
-    if file_nesting_enabled(cx) { "on" } else { "off" }
+    if file_nesting_enabled(cx) {
+        "on"
+    } else {
+        "off"
+    }
 }
 
 fn file_nesting_set_option(option_id: &str, cx: &mut App) -> bool {
     match option_id {
         "on" => file_nesting_set_enabled(true, cx),
         "off" => file_nesting_set_enabled(false, cx),
+        _ => false,
+    }
+}
+
+// The git panel tree view lives in the general settings surface
+// (`git_panel.tree_view` in settings.json), not kizra-fork.json;
+// this row mirrors that toggle on the Kizra page.
+const GIT_PANEL_VIEW_OPTIONS: &[SettingsOption] = &[
+    SettingsOption {
+        id: "tree",
+        label: "Tree",
+        disabled: false,
+    },
+    SettingsOption {
+        id: "list",
+        label: "List",
+        disabled: false,
+    },
+];
+
+fn git_panel_tree_view_enabled(cx: &App) -> bool {
+    settings::SettingsStore::global(cx)
+        .merged_settings()
+        .git_panel
+        .as_ref()
+        .and_then(|git_panel| git_panel.tree_view)
+        .unwrap_or(true)
+}
+
+fn git_panel_tree_view_set_enabled(enabled: bool, cx: &mut App) -> bool {
+    settings::SettingsStore::global(cx).update_settings_file(
+        <dyn fs::Fs>::global(cx),
+        move |content, _| {
+            content.git_panel.get_or_insert_default().tree_view = Some(enabled);
+        },
+    );
+    true
+}
+
+fn git_panel_tree_view_current(cx: &App) -> &'static str {
+    if git_panel_tree_view_enabled(cx) {
+        "tree"
+    } else {
+        "list"
+    }
+}
+
+fn git_panel_tree_view_set_option(option_id: &str, cx: &mut App) -> bool {
+    match option_id {
+        "tree" => git_panel_tree_view_set_enabled(true, cx),
+        "list" => git_panel_tree_view_set_enabled(false, cx),
         _ => false,
     }
 }
@@ -374,10 +467,7 @@ fn chat_content_width_set_enabled(enabled: bool, cx: &mut App) -> bool {
     settings::SettingsStore::global(cx).update_settings_file(
         <dyn fs::Fs>::global(cx),
         move |content, _| {
-            content
-                .agent
-                .get_or_insert_default()
-                .limit_content_width = Some(enabled);
+            content.agent.get_or_insert_default().limit_content_width = Some(enabled);
         },
     );
     true
@@ -596,7 +686,7 @@ fn title_bar_font_size_set_option(option_id: &str, cx: &mut App) -> bool {
     true
 }
 
-const FEATURES: [Feature; 23] = [
+const FEATURES: [Feature; 25] = [
     Feature {
         id: "permissions_presets_enabled",
         title: "Permission Presets",
@@ -785,6 +875,17 @@ const FEATURES: [Feature; 23] = [
         exact_current: None,
     },
     Feature {
+        id: "git_panel_tree_view",
+        title: "Git Panel View",
+        description: "Show git changes as a folder tree (like VS Code Source Control) instead of a flat file list.",
+        is_enabled: git_panel_tree_view_enabled,
+        set_enabled: git_panel_tree_view_set_enabled,
+        options: GIT_PANEL_VIEW_OPTIONS,
+        current: git_panel_tree_view_current,
+        set_option: git_panel_tree_view_set_option,
+        exact_current: None,
+    },
+    Feature {
         id: "chat_content_width",
         title: "Chat Content Width",
         description: "Center chat content at a maximum width, or stretch it full width. The exact width is set on the Agent settings page.",
@@ -809,12 +910,23 @@ const FEATURES: [Feature; 23] = [
     Feature {
         id: "app_zoom_enabled",
         title: "App Zoom",
-        description: "Zoom the whole UI with Ctrl/Cmd +/−. The level is remembered between restarts.",
+        description: "Zoom with Ctrl/Cmd +/−; the level is remembered between restarts. In Surface scope this level is the fallback for panels without their own zoom.",
         is_enabled: zoom::enabled,
         set_enabled: zoom::set_enabled,
         options: OFF_ON_OPTIONS,
         current: app_zoom_current,
         set_option: app_zoom_set_option,
+        exact_current: None,
+    },
+    Feature {
+        id: "zoom_scope",
+        title: "Zoom Scope",
+        description: "Surface zooms only the focused panel (editor, AI panel, project panel, terminal); Global zooms the whole app.",
+        is_enabled: zoom_scope_enabled,
+        set_enabled: zoom_scope_set_enabled,
+        options: ZOOM_SCOPE_OPTIONS,
+        current: zoom_scope_current,
+        set_option: zoom_scope_set_option,
         exact_current: None,
     },
     Feature {
@@ -984,6 +1096,7 @@ mod tests {
                 "chat_vscode_import_enabled",
                 "file_nesting_enabled",
                 "fonts_enabled",
+                "git_panel_tree_view",
                 "markdown_custom_css_enabled",
                 "markdown_in_tab_preview_enabled",
                 "markdown_preview_parity_enabled",
@@ -994,6 +1107,7 @@ mod tests {
                 "project_panel_font_size",
                 "title_bar_font_size",
                 "vscode_extensions_enabled",
+                "zoom_scope",
             ]
         );
         let total = FEATURES.len();
@@ -1054,12 +1168,14 @@ mod tests {
         assert!(feature("chat_checkpoints_enabled").is_some());
         assert!(feature("fonts_enabled").is_some());
         assert!(feature("file_nesting_enabled").is_some());
+        assert!(feature("git_panel_tree_view").is_some());
         assert!(feature("chat_content_width").is_some());
         assert!(feature("markdown_preview_width").is_some());
         assert!(feature("app_zoom_enabled").is_some());
         assert!(feature("project_panel_font_size").is_some());
         assert!(feature("title_bar_font_size").is_some());
-        assert_eq!(FEATURES.len(), 23);
+        assert!(feature("zoom_scope").is_some());
+        assert_eq!(FEATURES.len(), 25);
         assert!(feature("Permission Presets").is_none());
         assert!(feature("").is_none());
     }
@@ -1138,6 +1254,14 @@ mod tests {
             option_ids(feature("markdown_preview_width").expect("feature")),
             [("limited", "Limited"), ("full", "Full width")]
         );
+        assert_eq!(
+            option_ids(feature("git_panel_tree_view").expect("feature")),
+            [("tree", "Tree"), ("list", "List")]
+        );
+        assert_eq!(
+            option_ids(feature("zoom_scope").expect("feature")),
+            [("surface", "Surface"), ("global", "Global")]
+        );
         for id in ["project_panel_font_size", "title_bar_font_size"] {
             assert_eq!(
                 option_ids(feature(id).expect("feature")),
@@ -1185,8 +1309,16 @@ mod tests {
         assert!(should_noop("on", None, "on"));
         assert!(!should_noop("on", None, "off"));
         // Exact fn, exact preset value: only that preset no-ops.
-        assert!(should_noop("default14", Some(Some("default14")), "default14"));
-        assert!(!should_noop("default14", Some(Some("default14")), "large16"));
+        assert!(should_noop(
+            "default14",
+            Some(Some("default14")),
+            "default14"
+        ));
+        assert!(!should_noop(
+            "default14",
+            Some(Some("default14")),
+            "large16"
+        ));
         // Exact fn, non-preset value (15 -> nearest default14): selecting
         // the nearest preset must still write, not no-op.
         assert!(!should_noop("default14", Some(None), "default14"));
@@ -1236,10 +1368,12 @@ mod tests {
             // The source-button-side row has no off state; Left leads. The
             // width rows lead with their limited/centered state.
             let expected_first = match feature.id {
+                "git_panel_tree_view" => "tree",
                 "markdown_source_button_side" => "left",
                 "chat_content_width" => "centered",
                 "markdown_preview_width" => "limited",
                 "project_panel_font_size" | "title_bar_font_size" => "small12",
+                "zoom_scope" => "surface",
                 _ => "off",
             };
             assert_eq!(feature.options[0].id, expected_first, "{}", feature.id);

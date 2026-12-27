@@ -1118,7 +1118,7 @@ fn appearance_page() -> SettingsPage {
             }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Font Size",
-                description: "Font size for UI elements.",
+                description: "Font size for UI elements. App zoom (Ctrl/Cmd +/-) applies to the whole app in Global zoom scope, and follows the focused panel in Surface zoom scope; change scope on the Kizra settings page.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("ui_font_size"),

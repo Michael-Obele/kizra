@@ -968,7 +968,7 @@ pub struct GitPanelSettingsContent {
 
     /// Whether to show entries with tree or flat view in the panel
     ///
-    /// Default: false
+    /// Default: true
     pub tree_view: Option<bool>,
 
     /// Whether to show the addition/deletion change count next to each file in the Git panel.

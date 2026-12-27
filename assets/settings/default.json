@@ -1179,8 +1179,8 @@
     "collapse_untracked_diff": false,
     // Whether to show entries with tree or flat view in the panel
     //
-    // Default: false
-    "tree_view": false,
+    // Default: true
+    "tree_view": true,
     // Whether the git panel should open on startup.
     //
     // Default: false

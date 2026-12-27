@@ -7290,7 +7290,7 @@ See the [debugger page](../debugger.md) for more information about debugging sup
     "sort_by": "path",
     "group_by": "status",
     "collapse_untracked_diff": false,
-    "tree_view": false,
+    "tree_view": true,
     "scrollbar": {
       "show": null
     },

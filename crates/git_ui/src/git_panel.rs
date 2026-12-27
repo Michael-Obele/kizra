@@ -41,7 +41,7 @@ use git::repository::{
     UpstreamTrackingStatus, get_git_committer,
 };
 use git::stash::GitStash;
-use git::status::{DiffStat, StageStatus};
+use git::status::{DiffStat, StageStatus, StatusCode};
 use git::{
     Amend, Commit, RestoreFile, Signoff, SkipHooks, ToggleStaged, repository::RepoPath,
     status::FileStatus,
@@ -161,6 +161,10 @@ actions!(
         ExpandSelectedEntry,
         /// Collapses the selected entry to hide its children.
         CollapseSelectedEntry,
+        /// Expands all folders in tree view.
+        ExpandAllFolders,
+        /// Collapses all folders in tree view.
+        CollapseAllFolders,
         /// View unstaged changes
         ViewUnstagedChanges,
         /// View staged changes
@@ -461,6 +465,16 @@ fn git_panel_view_options_menu(
                         }
                     })
             })
+            .action_disabled_when(
+                !state.tree_view,
+                "Expand All Folders",
+                ExpandAllFolders.boxed_clone(),
+            )
+            .action_disabled_when(
+                !state.tree_view,
+                "Collapse All Folders",
+                CollapseAllFolders.boxed_clone(),
+            )
             .when(!state.tree_view, |this| {
                 this.separator()
                     .header("Sort By")
@@ -788,6 +802,29 @@ impl StageIntent {
     }
 }
 
+fn tree_status_letter(status: FileStatus) -> Option<(&'static str, Color)> {
+    match status {
+        FileStatus::Untracked => Some(("U", Color::Success)),
+        FileStatus::Ignored => None,
+        FileStatus::Unmerged(_) => Some(("!", Color::Error)),
+        FileStatus::Tracked(tracked) => {
+            let code = if tracked.worktree_status != StatusCode::Unmodified {
+                tracked.worktree_status
+            } else {
+                tracked.index_status
+            };
+            match code {
+                StatusCode::Modified | StatusCode::TypeChanged => Some(("M", Color::Warning)),
+                StatusCode::Added => Some(("A", Color::Success)),
+                StatusCode::Deleted => Some(("D", Color::Error)),
+                StatusCode::Renamed => Some(("R", Color::Info)),
+                StatusCode::Copied => Some(("C", Color::Info)),
+                StatusCode::Unmodified => None,
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DiffTarget {
     Uncommitted,
@@ -992,6 +1029,12 @@ struct TreeViewState {
 }
 
 impl TreeViewState {
+    fn set_all_folders_expanded(&mut self, expanded: bool) {
+        for expanded_value in self.expanded_dirs.values_mut() {
+            *expanded_value = expanded;
+        }
+    }
+
     fn build_tree_entries(
         &mut self,
         section: Section,
@@ -2596,6 +2639,37 @@ impl GitPanel {
         if let Some(index) = self.directory_entry_index(&directory_key) {
             self.selected_entry = Some(index);
             self.scroll_to_selected_entry(cx);
+        }
+    }
+
+    fn expand_all_folders(
+        &mut self,
+        _: &ExpandAllFolders,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_all_folders_expanded(true, window, cx);
+    }
+
+    fn collapse_all_folders(
+        &mut self,
+        _: &CollapseAllFolders,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_all_folders_expanded(false, window, cx);
+    }
+
+    fn set_all_folders_expanded(
+        &mut self,
+        expanded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(state) = self.view_mode.tree_state_mut() {
+            state.set_all_folders_expanded(expanded);
+            self.tree_expanded_dirs = state.expanded_dirs.clone();
+            self.update_visible_entries(window, cx);
         }
     }
 
@@ -6951,6 +7025,25 @@ impl GitPanel {
         path + file_name + depth * 2
     }
 
+    fn render_tree_view_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_tree_view = GitPanelSettings::get_global(cx).tree_view;
+        IconButton::new("tree-view-toggle", IconName::ListTree)
+            .icon_size(IconSize::Small)
+            .icon_color(if is_tree_view {
+                Color::Accent
+            } else {
+                Color::Muted
+            })
+            .tooltip(Tooltip::text(if is_tree_view {
+                "List view"
+            } else {
+                "Tree view"
+            }))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_tree_view(&ToggleTreeView, window, cx);
+            }))
+    }
+
     fn render_view_options_menu(&self, id: impl Into<ElementId>) -> impl IntoElement {
         let focus_handle = self.list_focus_handle.clone();
         // The branch list has a single section, so grouping doesn't apply.
@@ -7441,6 +7534,9 @@ impl GitPanel {
                 .child(
                     h_flex()
                         .gap_1()
+                        .when(!is_branch_mode, |this| {
+                            this.child(self.render_tree_view_toggle(cx))
+                        })
                         .child(self.render_view_options_menu("view_options_menu"))
                         .when(!is_branch_mode, |this| {
                             this.child(self.render_git_changes_actions_button(cx))
@@ -9435,6 +9531,13 @@ impl GitPanel {
             ElementId::Name(format!("entry_{}_{}_checkbox_wrapper", display_name, ix).into());
         let checkbox_id: ElementId =
             ElementId::Name(format!("entry_{}_{}_checkbox", display_name, ix).into());
+        let row_group_name: SharedString = format!("entry_group_{}", ix).into();
+        let stage_button_id: ElementId =
+            ElementId::Name(format!("entry_{}_{}_stage", display_name, ix).into());
+        let discard_button_id: ElementId =
+            ElementId::Name(format!("entry_{}_{}_discard", display_name, ix).into());
+        let hover_actions_id: ElementId =
+            ElementId::Name(format!("entry_{}_{}_hover_actions", display_name, ix).into());
 
         let stage_status = GitPanel::stage_status_for_entry(entry, &repo);
         let stage_intent = self.stage_intent_for_entry_index(ix);
@@ -9539,6 +9642,7 @@ impl GitPanel {
 
         h_flex()
             .id(id)
+            .group(row_group_name.clone())
             .h(self.list_item_height())
             .w_full()
             .pl_2p5()
@@ -9559,6 +9663,18 @@ impl GitPanel {
                     .overflow_hidden()
                     .child(name_row),
             )
+            .when(tree_view, |el| {
+                el.when_some(
+                    tree_status_letter(status),
+                    |this, (letter, letter_color)| {
+                        this.child(
+                            Label::new(letter)
+                                .size(LabelSize::Small)
+                                .color(letter_color),
+                        )
+                    },
+                )
+            })
             .when(GitPanelSettings::get_global(cx).diff_stats, |el| {
                 el.when_some(entry.diff_stat, move |this, stat| {
                     let id = format!("diff-stat-{}", id_for_diff_stat);
@@ -9569,7 +9685,89 @@ impl GitPanel {
                     ))
                 })
             })
-            .when(show_checkbox, |this| {
+            .when(tree_view && show_checkbox, |this| {
+                let stage_icon = if stage_intent.resolve_with(|| stage_status) {
+                    IconName::Plus
+                } else {
+                    IconName::Dash
+                };
+                let stage_label = stage_intent.label(|| stage_status);
+                let discard_label = if entry.status.is_created() {
+                    "Trash File"
+                } else if entry.status.is_deleted() {
+                    "Restore File"
+                } else {
+                    "Discard Changes"
+                };
+                let stage_button = IconButton::new(stage_button_id, stage_icon)
+                    .icon_size(IconSize::Small)
+                    .icon_color(Color::Muted)
+                    .hover_color(Color::Default)
+                    .disabled(!has_write_access || resolved_conflict)
+                    .tooltip(Tooltip::text(stage_label))
+                    .visible_on_hover(row_group_name.clone())
+                    .on_click({
+                        let entry = entry.clone();
+                        let git_panel = handle.clone();
+                        move |_, window, cx| {
+                            git_panel
+                                .update(cx, |this, cx| {
+                                    if !has_write_access || resolved_conflict {
+                                        return;
+                                    }
+                                    let list_entry = GitListEntry::TreeStatus(GitTreeStatusEntry {
+                                        entry: entry.clone(),
+                                        depth,
+                                    });
+                                    this.toggle_staged_for_entry(
+                                        &list_entry,
+                                        stage_intent,
+                                        window,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                })
+                                .ok();
+                            cx.stop_propagation();
+                        }
+                    });
+                let discard_button = IconButton::new(discard_button_id, IconName::Trash)
+                    .icon_size(IconSize::Small)
+                    .icon_color(Color::Muted)
+                    .hover_color(Color::Default)
+                    .disabled(!has_write_access || resolved_conflict)
+                    .tooltip(Tooltip::text(discard_label))
+                    .visible_on_hover(row_group_name.clone())
+                    .on_click({
+                        let git_panel = handle.clone();
+                        move |_, window, cx| {
+                            git_panel
+                                .update(cx, |this, cx| {
+                                    if !has_write_access || resolved_conflict {
+                                        return;
+                                    }
+                                    this.clear_marks();
+                                    this.selected_entry = Some(ix);
+                                    this.revert_selected(&RestoreFile::default(), window, cx);
+                                    cx.stop_propagation();
+                                })
+                                .ok();
+                            cx.stop_propagation();
+                        }
+                    });
+                this.child(
+                    div()
+                        .id(hover_actions_id)
+                        .flex_none()
+                        .occlude()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(h_flex().gap_0p5().child(stage_button).child(discard_button)),
+                )
+            })
+            .when(show_checkbox && !tree_view, |this| {
                 this.child(
                     div()
                         .id(checkbox_wrapper_id)
@@ -10261,6 +10459,8 @@ impl Render for GitPanel {
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::collapse_selected_entry))
             .on_action(cx.listener(Self::expand_selected_entry))
+            .on_action(cx.listener(Self::expand_all_folders))
+            .on_action(cx.listener(Self::collapse_all_folders))
             .on_action(cx.listener(Self::select_first))
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::select_previous))
