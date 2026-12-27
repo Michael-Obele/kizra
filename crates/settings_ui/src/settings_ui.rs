@@ -1075,6 +1075,10 @@ pub struct SettingsWindow {
     kizra_extensions_rebuild_pending: bool,
     /// Page title to navigate to after an `ActionLink` click (same reason).
     kizra_pending_nav_page: Option<&'static str>,
+    /// Active tab on the Extensions page: `"installed"` or `"vscode"`.
+    /// Kept on the window so rebuilds (install completions, settings
+    /// refreshes) rebuild the tab the user is looking at.
+    kizra_extensions_tab: &'static str,
 }
 
 struct SearchDocument {
@@ -1093,6 +1097,33 @@ struct SearchKeyLUTEntry {
     header_index: usize,
     item_index: usize,
     json_path: Option<&'static str>,
+}
+
+/// Resolves raw search match indices to `(page, header, item)` filter updates.
+///
+/// Pure and bounds-checked: a search task spawned against an older search
+/// index can complete after a page rebuild replaced the index and shrank
+/// the filter table, so out-of-range matches are skipped instead of
+/// panicking.
+fn collect_match_updates(
+    key_lut: &[SearchKeyLUTEntry],
+    filter_table_lens: &[usize],
+    match_indices: impl Iterator<Item = usize>,
+) -> Vec<(usize, usize, usize)> {
+    let mut updates = Vec::new();
+    for match_index in match_indices {
+        let Some(entry) = key_lut.get(match_index) else {
+            continue;
+        };
+        let Some(page_len) = filter_table_lens.get(entry.page_index) else {
+            continue;
+        };
+        if entry.header_index >= *page_len || entry.item_index >= *page_len {
+            continue;
+        }
+        updates.push((entry.page_index, entry.header_index, entry.item_index));
+    }
+    updates
 }
 
 struct SubPage {
@@ -1617,7 +1648,9 @@ impl SettingsPageItem {
                                     })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         let selected = match &on_select {
-                                            Some(on_select) => on_select(option_id, cx),
+                                            Some(on_select) => {
+                                                on_select(option_id, this, window, cx)
+                                            }
                                             None => kizra_fork::settings_page::set_option(
                                                 &row_id, option_id, cx,
                                             ),
@@ -1991,8 +2024,11 @@ struct KizraOptionRow {
     files: FileMask,
     /// Per-row selection handler for rows that are not registry features
     /// (Extensions page). `None` routes to
-    /// `kizra_fork::settings_page::set_option` by row id.
-    on_select: Option<Arc<dyn Fn(&str, &mut App) -> bool + Send + Sync>>,
+    /// `kizra_fork::settings_page::set_option` by row id. The window is
+    /// passed so the Extensions tab row can switch tabs (and let the
+    /// render arm's `refresh_kizra_pages` rebuild the page to match).
+    on_select:
+        Option<Arc<dyn Fn(&str, &mut SettingsWindow, &mut Window, &mut App) -> bool + Send + Sync>>,
     /// Container focus handle used to clamp arrow-key focus movement to
     /// this row. Preserved across page rebuilds by
     /// `refresh_kizra_page_items`; excluded from `PartialEq` (identity, not
@@ -2359,6 +2395,7 @@ impl SettingsWindow {
             kizra_extension_search_open: false,
             kizra_extensions_rebuild_pending: false,
             kizra_pending_nav_page: None,
+            kizra_extensions_tab: "installed",
         };
 
         this.fetch_files(window, cx);
@@ -2611,16 +2648,25 @@ impl SettingsWindow {
             page.fill(false);
         }
 
-        for match_index in match_indices {
-            let SearchKeyLUTEntry {
-                page_index,
-                header_index,
-                item_index,
-                ..
-            } = search_index.key_lut[match_index];
-            let page = &mut self.filter_table[page_index];
-            page[header_index] = true;
-            page[item_index] = true;
+        // Bounds-checked via collect_match_updates (a stale task may resolve
+        // against this newer index/filter table), and get_mut-guarded again
+        // here so no indexing path can panic.
+        let filter_table_lens: Vec<usize> =
+            self.filter_table.iter().map(|page| page.len()).collect();
+        let updates = collect_match_updates(
+            &search_index.key_lut,
+            &filter_table_lens,
+            match_indices,
+        );
+        for (page_index, header_index, item_index) in updates {
+            if let Some(page) = self.filter_table.get_mut(page_index) {
+                if let Some(cell) = page.get_mut(header_index) {
+                    *cell = true;
+                }
+                if let Some(cell) = page.get_mut(item_index) {
+                    *cell = true;
+                }
+            }
         }
         self.has_query = true;
         self.filter_matches_to_file();
@@ -2722,6 +2768,11 @@ impl SettingsWindow {
     }
 
     fn build_search_index(&mut self) {
+        // Replacing the index invalidates any in-flight search over the old
+        // one: dropping the Task cancels it (same pattern as update_matches),
+        // and apply_match_indices bounds-checks regardless.
+        self.search_task.take();
+
         fn split_into_words(parts: &[&str]) -> Vec<String> {
             parts
                 .iter()
@@ -2902,7 +2953,8 @@ impl SettingsWindow {
         if self.pages.is_empty() {
             self.pages = page_data::settings_data(cx);
             self.pages.push(kizra_settings_page(cx));
-            self.pages.push(kizra_extensions_page(cx));
+            self.pages
+                .push(kizra_extensions_page(cx, self.kizra_extensions_tab));
             self.build_navbar(cx);
             self.setup_navbar_focus_subscriptions(window, cx);
             self.build_content_handles(window, cx);
@@ -5085,7 +5137,8 @@ fn refresh_kizra_page_items(
     window: &mut Window,
     cx: &mut Context<SettingsWindow>,
 ) {
-    refresh_kizra_page_items_titled(settings_window, window, cx, "Kizra", kizra_settings_page);
+    let build_page = |cx: &App| kizra_settings_page(cx);
+    refresh_kizra_page_items_titled(settings_window, window, cx, "Kizra", &build_page);
 }
 
 fn refresh_extensions_page_items(
@@ -5093,13 +5146,27 @@ fn refresh_extensions_page_items(
     window: &mut Window,
     cx: &mut Context<SettingsWindow>,
 ) {
-    refresh_kizra_page_items_titled(
-        settings_window,
-        window,
-        cx,
-        "Extensions",
-        kizra_extensions_page,
-    );
+    // A tab switch swaps whole sections; if the item count happens to
+    // stay the same the in-place path keeps stale search words, so
+    // rebuild the index when the built tab row disagrees with the page.
+    let tab_changed = settings_window
+        .pages
+        .iter()
+        .find(|page| page.title == "Extensions")
+        .and_then(|page| page.items.first())
+        .is_some_and(|item| match item {
+            SettingsPageItem::KizraOptions(row) => {
+                row.id == "kizra_extensions_tab"
+                    && row.selected != settings_window.kizra_extensions_tab
+            }
+            _ => false,
+        });
+    let tab = settings_window.kizra_extensions_tab;
+    let build_page = move |cx: &App| kizra_extensions_page(cx, tab);
+    refresh_kizra_page_items_titled(settings_window, window, cx, "Extensions", &build_page);
+    if tab_changed {
+        settings_window.build_search_index();
+    }
 }
 
 /// Refreshes both Kizra-owned pages (feature toggles can change the
@@ -5118,7 +5185,7 @@ fn refresh_kizra_page_items_titled(
     window: &mut Window,
     cx: &mut Context<SettingsWindow>,
     title: &'static str,
-    build_page: fn(&App) -> SettingsPage,
+    build_page: &dyn Fn(&App) -> SettingsPage,
 ) {
     let Some(page_index) = settings_window
         .pages
@@ -5156,7 +5223,9 @@ fn refresh_kizra_page_items_titled(
 
 /// Rebuilds all settings pages and closes the extension search overlay.
 /// Used by async install completions that run outside the settings window
-/// entity (search modal, `.vsix` picker).
+/// entity (search modal, `.vsix` picker). The found window's
+/// `kizra_extensions_tab` is preserved: `rebuild_pages`/`build_ui` read it
+/// when rebuilding the Extensions page.
 pub(crate) fn rebuild_extensions_page(cx: &mut App) {
     // Install completions land here from async tasks without a `&mut App`
     // at the backend call site; invalidate here so the palette catalog
@@ -5218,119 +5287,191 @@ const EXTENSION_EXTERNAL_OPTIONS: &[kizra_fork::settings_page::SettingsOption] =
         disabled: true,
     }];
 
-fn kizra_extensions_page(cx: &App) -> SettingsPage {
-    let mut items = vec![SettingsPageItem::SectionHeader("Installed")];
-    for row in kizra_fork::settings_page::extension_rows(cx) {
-        let version_suffix = row
-            .version
-            .as_deref()
-            .map(|version| format!(" ({version})"))
-            .unwrap_or_default();
-        let (options, selected, on_select) = if row.managed {
-            let extension_id = row.id.clone();
-            (
-                EXTENSION_ENABLED_OPTIONS.to_vec(),
-                if row.enabled { "enabled" } else { "disabled" },
-                Some(Arc::new(move |option_id: &str, cx: &mut App| {
-                    kizra_fork::settings_page::set_extension_enabled(
-                        &extension_id,
-                        option_id == "enabled",
-                        cx,
-                    )
-                })
-                    as Arc<dyn Fn(&str, &mut App) -> bool + Send + Sync>),
-            )
-        } else {
-            (EXTENSION_EXTERNAL_OPTIONS.to_vec(), "external", None)
-        };
-        let description = if row.managed {
-            format!("{}{}", row.id, version_suffix)
-        } else {
-            format!(
-                "{}{} — Managed by VS Code, read-only in Kizra",
-                row.id, version_suffix
-            )
-        };
-        items.push(SettingsPageItem::KizraOptions(KizraOptionRow {
-            id: row.id.clone().into(),
-            title: row.name.clone().into(),
-            description: Some(description.into()),
-            options,
-            selected,
-            files: USER,
-            on_select,
-            focus_handle: Some(cx.focus_handle()),
-        }));
-        if row.managed {
-            let extension_id = row.id.clone();
-            let display_name = row.name.clone();
-            items.push(SettingsPageItem::ActionLink(ActionLink {
-                title: format!("Uninstall {display_name}").into(),
-                description: Some(row.description.clone().into()),
-                button_text: "Uninstall".into(),
-                files: USER,
-                on_click: Arc::new(move |this, _window, cx| {
-                    match kizra_fork::settings_page::uninstall_extension(&extension_id, cx) {
-                        Ok(()) => {
-                            log::info!("kizra-fork: uninstalled extension {extension_id}");
-                            this.kizra_extensions_rebuild_pending = true;
-                        }
-                        Err(error) => {
-                            log::warn!("kizra-fork: failed to uninstall {extension_id}: {error}");
-                        }
-                    }
-                }),
-            }));
-        }
-    }
+const EXTENSIONS_TAB_OPTIONS: &[kizra_fork::settings_page::SettingsOption] = &[
+    kizra_fork::settings_page::SettingsOption {
+        id: "installed",
+        label: "Installed",
+        disabled: false,
+    },
+    kizra_fork::settings_page::SettingsOption {
+        id: "vscode",
+        label: "VS Code (Open VSX)",
+        disabled: false,
+    },
+];
 
-    items.push(SettingsPageItem::SectionHeader("Discover"));
-    match kizra_fork::vscode::extension_source(cx) {
-        "openvsx" => {
+fn kizra_extensions_page(cx: &App, tab: &str) -> SettingsPage {
+    let tab = if tab == "vscode" {
+        "vscode"
+    } else {
+        "installed"
+    };
+    let mut items = vec![SettingsPageItem::KizraOptions(KizraOptionRow {
+        id: "kizra_extensions_tab".into(),
+        title: "Extensions".into(),
+        description: Some(
+            "Installed on this machine, or browse VS Code extensions from Open VSX.".into(),
+        ),
+        options: EXTENSIONS_TAB_OPTIONS.to_vec(),
+        selected: tab,
+        files: USER,
+        on_select: Some(Arc::new(
+            |option_id: &str, this: &mut SettingsWindow, _window: &mut Window, _cx: &mut App| {
+                this.kizra_extensions_tab = if option_id == "vscode" {
+                    "vscode"
+                } else {
+                    "installed"
+                };
+                true
+            },
+        )
+            as Arc<
+                dyn Fn(&str, &mut SettingsWindow, &mut Window, &mut App) -> bool + Send + Sync,
+            >),
+        focus_handle: Some(cx.focus_handle()),
+    })];
+    if tab == "vscode" {
+        items.push(SettingsPageItem::SectionHeader("VS Code (Open VSX)"));
+    } else {
+        items.push(SettingsPageItem::SectionHeader("Installed"));
+    }
+    if tab == "installed" {
+        let extension_rows = kizra_fork::settings_page::extension_rows(cx);
+        if extension_rows.is_empty() {
             items.push(SettingsPageItem::ActionLink(ActionLink {
-                title: "Search Open VSX…".into(),
-                description: Some(
-                    "Extensions from open-vsx.org (the Microsoft Marketplace is not supported)."
-                        .into(),
-                ),
-                button_text: "Search".into(),
+                title: "No extensions installed yet — open the VS Code tab to browse Open VSX."
+                    .into(),
+                description: None,
+                button_text: "Browse VS Code".into(),
                 files: USER,
                 on_click: Arc::new(|this, _window, _cx| {
-                    this.kizra_extension_search_open = true;
+                    this.kizra_extensions_tab = "vscode";
+                    this.kizra_extensions_rebuild_pending = true;
                 }),
             }));
-            items.push(install_vsix_action_link());
         }
-        "local" => {
-            items.push(SettingsPageItem::ActionLink(ActionLink {
-                title: "Open VSX search is off".into(),
-                description: Some(
-                    "The VS Code Extension Host is set to Local only. Switch to Local + Open VSX on the Kizra page to search."
-                        .into(),
-                ),
-                button_text: "Open Kizra page".into(),
+        for row in extension_rows {
+            let version_suffix = row
+                .version
+                .as_deref()
+                .map(|version| format!(" ({version})"))
+                .unwrap_or_default();
+            let (options, selected, on_select) = if row.managed {
+                let extension_id = row.id.clone();
+                (
+                    EXTENSION_ENABLED_OPTIONS.to_vec(),
+                    if row.enabled { "enabled" } else { "disabled" },
+                    Some(Arc::new(
+                        move |option_id: &str,
+                              _this: &mut SettingsWindow,
+                              _window: &mut Window,
+                              cx: &mut App| {
+                            kizra_fork::settings_page::set_extension_enabled(
+                                &extension_id,
+                                option_id == "enabled",
+                                cx,
+                            )
+                        },
+                    )
+                        as Arc<
+                            dyn Fn(&str, &mut SettingsWindow, &mut Window, &mut App) -> bool
+                                + Send
+                                + Sync,
+                        >),
+                )
+            } else {
+                (EXTENSION_EXTERNAL_OPTIONS.to_vec(), "external", None)
+            };
+            let description = if row.managed {
+                format!("{}{}", row.id, version_suffix)
+            } else {
+                format!(
+                    "{}{} — Managed by VS Code, read-only in Kizra",
+                    row.id, version_suffix
+                )
+            };
+            items.push(SettingsPageItem::KizraOptions(KizraOptionRow {
+                id: row.id.clone().into(),
+                title: row.name.clone().into(),
+                description: Some(description.into()),
+                options,
+                selected,
                 files: USER,
-                on_click: Arc::new(|this, _window, _cx| {
-                    this.kizra_pending_nav_page = Some("Kizra");
-                }),
+                on_select,
+                focus_handle: Some(cx.focus_handle()),
             }));
-            // Installing from a local file does not need network access, so
-            // it stays available in Local-only mode.
-            items.push(install_vsix_action_link());
+            if row.managed {
+                let extension_id = row.id.clone();
+                let display_name = row.name.clone();
+                items.push(SettingsPageItem::ActionLink(ActionLink {
+                    title: format!("Uninstall {display_name}").into(),
+                    description: Some(row.description.clone().into()),
+                    button_text: "Uninstall".into(),
+                    files: USER,
+                    on_click: Arc::new(move |this, _window, cx| {
+                        match kizra_fork::settings_page::uninstall_extension(&extension_id, cx) {
+                            Ok(()) => {
+                                log::info!("kizra-fork: uninstalled extension {extension_id}");
+                                this.kizra_extensions_rebuild_pending = true;
+                            }
+                            Err(error) => {
+                                log::warn!(
+                                    "kizra-fork: failed to uninstall {extension_id}: {error}"
+                                );
+                            }
+                        }
+                    }),
+                }));
+            }
         }
-        _ => {
-            items.push(SettingsPageItem::ActionLink(ActionLink {
-                title: "Extension discovery is off".into(),
-                description: Some(
-                    "Turn on the VS Code Extension Host (Local + Open VSX) on the Kizra page to search and install."
-                        .into(),
-                ),
-                button_text: "Open Kizra page".into(),
-                files: USER,
-                on_click: Arc::new(|this, _window, _cx| {
-                    this.kizra_pending_nav_page = Some("Kizra");
-                }),
-            }));
+    } else {
+        match kizra_fork::vscode::extension_source(cx) {
+            "openvsx" => {
+                items.push(SettingsPageItem::ActionLink(ActionLink {
+                    title: "Search Open VSX…".into(),
+                    description: Some(
+                        "Extensions from open-vsx.org (the Microsoft Marketplace is not supported)."
+                            .into(),
+                    ),
+                    button_text: "Search".into(),
+                    files: USER,
+                    on_click: Arc::new(|this, _window, _cx| {
+                        this.kizra_extension_search_open = true;
+                    }),
+                }));
+                items.push(install_vsix_action_link());
+            }
+            "local" => {
+                items.push(SettingsPageItem::ActionLink(ActionLink {
+                    title: "Open VSX search is off".into(),
+                    description: Some(
+                        "The VS Code Extension Host is set to Local only. Switch to Local + Open VSX on the Kizra page to search."
+                            .into(),
+                    ),
+                    button_text: "Open Kizra page".into(),
+                    files: USER,
+                    on_click: Arc::new(|this, _window, _cx| {
+                        this.kizra_pending_nav_page = Some("Kizra");
+                    }),
+                }));
+                // Installing from a local file does not need network access, so
+                // it stays available in Local-only mode.
+                items.push(install_vsix_action_link());
+            }
+            _ => {
+                items.push(SettingsPageItem::ActionLink(ActionLink {
+                    title: "Extension discovery is off".into(),
+                    description: Some(
+                        "Turn on the VS Code Extension Host (Local + Open VSX) on the Kizra page to search and install."
+                            .into(),
+                    ),
+                    button_text: "Open Kizra page".into(),
+                    files: USER,
+                    on_click: Arc::new(|this, _window, _cx| {
+                        this.kizra_pending_nav_page = Some("Kizra");
+                    }),
+                }));
+            }
         }
     }
 
@@ -6330,6 +6471,7 @@ pub mod test {
             kizra_extension_search_open: false,
             kizra_extensions_rebuild_pending: false,
             kizra_pending_nav_page: None,
+            kizra_extensions_tab: "installed",
         };
 
         settings_window.build_filter_table();
@@ -8481,6 +8623,33 @@ pub mod test {
         );
     }
 
+    #[test]
+    fn test_collect_match_updates_skips_out_of_range_after_shrink() {
+        let entry = |page_index, header_index, item_index| SearchKeyLUTEntry {
+            page_index,
+            header_index,
+            item_index,
+            json_path: None,
+        };
+        // Index built against a taller page set than the current filter table.
+        let key_lut = vec![
+            entry(0, 0, 1),
+            entry(1, 2, 5),
+            entry(2, 0, 1),
+            entry(0, 9, 1),
+            entry(0, 0, 7),
+        ];
+        let filter_table_lens = [3usize, 4];
+        let updates = collect_match_updates(
+            &key_lut,
+            &filter_table_lens,
+            [0usize, 1, 2, 3, 4, 99].into_iter(),
+        );
+        // Only match 0 survives: 1 exceeds page 1's len, 2's page is gone,
+        // 3/4 exceed page 0's len, 99 is past the lut itself.
+        assert_eq!(updates, [(0, 0, 1)]);
+    }
+
     #[gpui::test]
     fn kizra_options_row_renders_and_indexes(cx: &mut gpui::TestAppContext) {
         let (settings_window, cx) = cx.add_window_view(|window, cx| {
@@ -8517,6 +8686,71 @@ pub mod test {
                 item => panic!("unexpected item: {item:?}"),
             }
         });
+    }
+
+    #[gpui::test]
+    fn kizra_extensions_page_installed_tab(cx: &mut gpui::TestAppContext) {
+        let page = cx.update(|cx| kizra_extensions_page(cx, "installed"));
+        assert_eq!(page.title, "Extensions");
+        match &page.items[0] {
+            SettingsPageItem::KizraOptions(row) => {
+                assert_eq!(row.id, "kizra_extensions_tab");
+                assert_eq!(row.title, "Extensions");
+                assert_eq!(row.selected, "installed");
+                assert_eq!(
+                    row.options
+                        .iter()
+                        .map(|option| (option.id, option.label))
+                        .collect::<Vec<_>>(),
+                    vec![("installed", "Installed"), ("vscode", "VS Code (Open VSX)"),]
+                );
+            }
+            item => panic!("first item should be the tab row: {item:?}"),
+        }
+        assert!(
+            page.items
+                .iter()
+                .any(|item| matches!(item, SettingsPageItem::SectionHeader("Installed"))),
+            "installed tab should show the Installed header"
+        );
+        assert!(
+            !page
+                .items
+                .iter()
+                .any(|item| matches!(item, SettingsPageItem::SectionHeader("VS Code (Open VSX)"))),
+            "installed tab should not show the VS Code (Open VSX) header"
+        );
+    }
+
+    #[gpui::test]
+    fn kizra_extensions_page_vscode_tab(cx: &mut gpui::TestAppContext) {
+        let page = cx.update(|cx| kizra_extensions_page(cx, "vscode"));
+        match &page.items[0] {
+            SettingsPageItem::KizraOptions(row) => {
+                assert_eq!(row.id, "kizra_extensions_tab");
+                assert_eq!(row.selected, "vscode");
+            }
+            item => panic!("first item should be the tab row: {item:?}"),
+        }
+        assert!(
+            page.items
+                .iter()
+                .any(|item| matches!(item, SettingsPageItem::SectionHeader("VS Code (Open VSX)"))),
+            "vscode tab should show the VS Code (Open VSX) header"
+        );
+        assert!(
+            !page
+                .items
+                .iter()
+                .any(|item| matches!(item, SettingsPageItem::SectionHeader("Installed"))),
+            "vscode tab should not show the Installed header"
+        );
+        assert!(
+            page.items
+                .iter()
+                .any(|item| matches!(item, SettingsPageItem::ActionLink(_))),
+            "vscode tab should show a Discover action (search, notice, or .vsix install)"
+        );
     }
 
     fn draw_settings_page(
