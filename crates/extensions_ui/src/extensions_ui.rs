@@ -410,6 +410,7 @@ pub struct ExtensionsPage {
     local_search_task: Option<Task<()>>,
     upsells: BTreeSet<Feature>,
     vscode_extensions: Vec<kizra_fork::extensions::InstalledExtensionRow>,
+    vscode_expanded_id: Option<String>,
     vscode_install_in_progress: bool,
 }
 
@@ -488,6 +489,7 @@ impl ExtensionsPage {
                 query_editor,
                 upsells: BTreeSet::default(),
                 vscode_extensions,
+                vscode_expanded_id: None,
                 vscode_install_in_progress: false,
             };
             this.update_local_search_results(cx);
@@ -1325,6 +1327,15 @@ impl ExtensionsPage {
         self.vscode_extensions = kizra_fork::extensions::installed_extension_rows(
             kizra_fork::extensions::installed_extensions(cx),
         );
+        if let Some(expanded_id) = &self.vscode_expanded_id {
+            if !self
+                .vscode_extensions
+                .iter()
+                .any(|row| &row.id == expanded_id)
+            {
+                self.vscode_expanded_id = None;
+            }
+        }
         cx.notify();
     }
 
@@ -1470,7 +1481,19 @@ impl ExtensionsPage {
                     .w_full()
                     .gap_2()
                     .justify_between()
-                    .child(Headline::new("VS Code Extensions").size(HeadlineSize::Small))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Headline::new("VS Code Extensions").size(HeadlineSize::Small),
+                            )
+                            .child(
+                                Label::new("Beta")
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            ),
+                    )
                     .child(
                         h_flex()
                             .gap_1p5()
@@ -1531,126 +1554,207 @@ impl ExtensionsPage {
                             .gap_2()
                             .when(self.vscode_extensions.is_empty(), |this| {
                                 this.child(
-                                    Label::new("No VS Code extensions installed.")
+                                    Label::new(
+                                        "No VS Code extensions installed in Kizra yet. Browse Open VSX or install from a .vsix file.",
+                                    )
                                         .size(LabelSize::Small)
                                         .color(Color::Muted),
                                 )
                             })
-                            .children(self.vscode_extensions.iter().map(|row| {
-                                let extension_id = row.id.clone();
-                                let enabled = row.enabled;
-                                h_flex()
-                                    .w_full()
-                                    .gap_2()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        v_flex()
-                                            .gap_0p5()
-                                            .child(Label::new(row.title.clone()))
-                                            .child(
-                                                h_flex()
-                                                    .gap_1p5()
-                                                    .child(
-                                                        Label::new(row.subtitle.clone())
-                                                            .size(LabelSize::Small)
-                                                            .color(Color::Muted),
-                                                    )
-                                                    .child(
-                                                        Label::new(row.badge_label)
-                                                            .size(LabelSize::Small)
-                                                            .color(if row.managed {
-                                                                Color::Default
-                                                            } else {
-                                                                Color::Muted
-                                                            }),
-                                                    ),
-                                            ),
-                                    )
-                                    .when(row.managed, |this| {
+                            .children(
+                                self.vscode_extensions.iter().enumerate().map(
+                                    |(index, row)| {
+                                        let extension_id = row.id.clone();
+                                        let enabled = row.enabled;
+                                        let is_expanded =
+                                            self.vscode_expanded_id.as_deref() == Some(row.id.as_str());
                                         let toggle_id = extension_id.clone();
                                         let uninstall_id = extension_id.clone();
-                                        this.child(
-                                            h_flex()
-                                                .gap_1p5()
-                                                .when_some(row.toggle_label, |this, label| {
-                                                    this.child(
-                                                        Button::new(
-                                                            SharedString::from(format!(
-                                                                "vscode-toggle-{toggle_id}"
-                                                            )),
-                                                            label,
-                                                        )
-                                                        .style(ButtonStyle::Outlined)
-                                                        .size(ButtonSize::Compact)
-                                                        .on_click(cx.listener(
-                                                            move |this, _event, _window, cx| {
-                                                                let succeeded =
-                                                                    kizra_fork::extensions::set_enabled(
-                                                                        &toggle_id,
-                                                                        !enabled,
-                                                                        cx,
-                                                                    );
-                                                                this.refresh_vscode_extensions(cx);
-                                                                if !succeeded {
-                                                                    this.show_vscode_status_toast(
-                                                                        format!(
-                                                                            "Failed to update {toggle_id}"
-                                                                        ),
-                                                                        true,
-                                                                        cx,
-                                                                    );
-                                                                }
-                                                            },
-                                                        )),
-                                                    )
-                                                })
-                                                .child(
-                                                    Button::new(
-                                                        SharedString::from(format!(
-                                                            "vscode-uninstall-{uninstall_id}"
-                                                        )),
-                                                        "Uninstall",
-                                                    )
-                                                    .style(ButtonStyle::Outlined)
-                                                    .size(ButtonSize::Compact)
+                                        let clicked_id = extension_id.clone();
+                                        v_flex()
+                                            .w_full()
+                                            .gap_1()
+                                            .child(
+                                                h_flex()
+                                                    .id(("vscode-extension-row", index))
+                                                    .w_full()
+                                                    .gap_2()
+                                                    .py_1()
+                                                    .px_2()
+                                                    .rounded_md()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .cursor_pointer()
+                                                    .hover(|style| {
+                                                        style.bg(cx.theme().colors().element_hover)
+                                                    })
                                                     .on_click(cx.listener(
                                                         move |this, _event, _window, cx| {
-                                                            match kizra_fork::extensions::uninstall(
-                                                                &uninstall_id,
-                                                                cx,
-                                                            ) {
-                                                                Ok(_) => {
-                                                                    this.refresh_vscode_extensions(
-                                                                        cx,
-                                                                    );
-                                                                    this.show_vscode_status_toast(
-                                                                        format!(
-                                                                            "Uninstalled {uninstall_id}"
-                                                                        ),
-                                                                        false,
-                                                                        cx,
-                                                                    );
-                                                                }
-                                                                Err(error) => {
-                                                                    // Partial removal is reported as an error; reload so
-                                                                    // the row reflects whatever actually changed.
-                                                                    this.refresh_vscode_extensions(cx);
-                                                                    this.show_vscode_status_toast(
-                                                                        format!(
-                                                                            "Failed to uninstall {uninstall_id}: {error}"
-                                                                        ),
-                                                                        true,
-                                                                        cx,
-                                                                    );
-                                                                }
-                                                            }
+                                                            this.vscode_expanded_id =
+                                                                if this.vscode_expanded_id.as_deref()
+                                                                    == Some(clicked_id.as_str())
+                                                                {
+                                                                    None
+                                                                } else {
+                                                                    Some(clicked_id.clone())
+                                                                };
+                                                            cx.notify();
                                                         },
-                                                    )),
-                                                ),
-                                        )
-                                    })
-                            })),
+                                                    ))
+                                                    .child(
+                                                        v_flex()
+                                                            .gap_0p5()
+                                                            .child(Label::new(row.title.clone()))
+                                                            .child(
+                                                                h_flex()
+                                                                    .gap_1p5()
+                                                                    .child(
+                                                                        Label::new(
+                                                                            row.subtitle.clone(),
+                                                                        )
+                                                                        .size(LabelSize::Small)
+                                                                        .color(Color::Muted),
+                                                                    )
+                                                                    .child(
+                                                                        Label::new(row.badge_label)
+                                                                            .size(LabelSize::Small)
+                                                                            .color(if row.managed {
+                                                                                Color::Default
+                                                                            } else {
+                                                                                Color::Muted
+                                                                            }),
+                                                                    ),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_1p5()
+                                                            .when_some(
+                                                                row.toggle_label,
+                                                                |this, label| {
+                                                                    this.child(
+                                                                        Button::new(
+                                                                            SharedString::from(
+                                                                                format!(
+                                                                                    "vscode-toggle-{toggle_id}"
+                                                                                ),
+                                                                            ),
+                                                                            label,
+                                                                        )
+                                                                        .style(ButtonStyle::Outlined)
+                                                                        .size(ButtonSize::Compact)
+                                                                        .on_click(cx.listener(
+                                                                            move |this,
+                                                                                  _event,
+                                                                                  _window,
+                                                                                  cx| {
+                                                                                let succeeded =
+                                                                                    kizra_fork::extensions::set_enabled(
+                                                                                        &toggle_id,
+                                                                                        !enabled,
+                                                                                        cx,
+                                                                                    );
+                                                                                this.refresh_vscode_extensions(cx);
+                                                                                if !succeeded {
+                                                                                    this.show_vscode_status_toast(
+                                                                                        format!(
+                                                                                            "Failed to update {toggle_id}"
+                                                                                        ),
+                                                                                        true,
+                                                                                        cx,
+                                                                                    );
+                                                                                }
+                                                                            },
+                                                                        )),
+                                                                    )
+                                                                },
+                                                            )
+                                                            .when(row.managed, |this| {
+                                                                this.child(
+                                                                    Button::new(
+                                                                        SharedString::from(
+                                                                            format!(
+                                                                                "vscode-uninstall-{uninstall_id}"
+                                                                            ),
+                                                                        ),
+                                                                        "Uninstall",
+                                                                    )
+                                                                    .style(ButtonStyle::Outlined)
+                                                                    .size(ButtonSize::Compact)
+                                                                    .on_click(cx.listener(
+                                                                        move |this,
+                                                                              _event,
+                                                                              _window,
+                                                                              cx| {
+                                                                            match kizra_fork::extensions::uninstall(
+                                                                                &uninstall_id,
+                                                                                cx,
+                                                                            ) {
+                                                                                Ok(_) => {
+                                                                                    this.refresh_vscode_extensions(cx);
+                                                                                    this.show_vscode_status_toast(
+                                                                                        format!(
+                                                                                            "Uninstalled {uninstall_id}"
+                                                                                        ),
+                                                                                        false,
+                                                                                        cx,
+                                                                                    );
+                                                                                }
+                                                                                Err(error) => {
+                                                                                    // Partial removal is reported as an error; reload so
+                                                                                    // the row reflects whatever actually changed.
+                                                                                    this.refresh_vscode_extensions(cx);
+                                                                                    this.show_vscode_status_toast(
+                                                                                        format!(
+                                                                                            "Failed to uninstall {uninstall_id}: {error}"
+                                                                                        ),
+                                                                                        true,
+                                                                                        cx,
+                                                                                    );
+                                                                                }
+                                                                            }
+                                                                        },
+                                                                    )),
+                                                                )
+                                                            }),
+                                                    ),
+                                            )
+                                            .when(is_expanded, |this| {
+                                                this.child(
+                                                    v_flex()
+                                                        .gap_0p5()
+                                                        .px_2()
+                                                        .child(
+                                                            Label::new(row.subtitle.clone())
+                                                                .size(LabelSize::Small)
+                                                                .color(Color::Muted),
+                                                        )
+                                                        .when(
+                                                            !row.dir.as_os_str().is_empty(),
+                                                            |this| {
+                                                                this.child(
+                                                                    Label::new(
+                                                                        row.dir.display().to_string(),
+                                                                    )
+                                                                    .size(LabelSize::Small)
+                                                                    .color(Color::Muted),
+                                                                )
+                                                            },
+                                                        )
+                                                        .child(
+                                                            Label::new(if row.managed {
+                                                                "Installed by Kizra: you can enable, disable, or uninstall it here."
+                                                            } else {
+                                                                "In an external folder pointed to by KIZRA_VSCODE_EXTENSIONS_DIR: enable/disable here applies only in Kizra, and it cannot be uninstalled from here."
+                                                            })
+                                                            .size(LabelSize::Small)
+                                                            .color(Color::Muted),
+                                                        ),
+                                                )
+                                            })
+                                    },
+                                ),
+                            ),
                     ),
             )
     }

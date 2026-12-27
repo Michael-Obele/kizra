@@ -120,6 +120,40 @@ outline/reference-nav/diagnostics → custom CSS + trust gating.
 - Local compile gate: `script/check-local` (scoped `cargo check`, `-j2`, disk
   guard, pinned-toolchain probe, sccache best-effort). Verified end-to-end on
   pinned 1.100.0 after toolchain repair; release bundle still builds only in CI.
+- **VS Code extension support is Beta** (marked in UI 2026-12-27) and the store is
+  **isolated**: only installs under Kizra's managed root (Open VSX / `.vsix`) are
+  listed and run; VS Code's own `~/.vscode/extensions` is never pulled in. The
+  `KIZRA_VSCODE_EXTENSIONS_DIR` env override remains for deliberate dev pointing.
+
+## VS Code extension host roadmap: hybrid (Path C)
+
+Decision (2026-12-27): instead of growing the hand-written shim (`vscode_host.js`)
+forever, adopt upstream's extension host with our own MainThread services — the
+RSCode model, scoped to Zed's workbench. Rejected: full workbench port (too large)
+and shim-forever (every unimplemented API is a silent stub: all `register*Provider`
+calls are `noopDisposable`, diagnostics/status-bar are inert, webview panels throw).
+
+Tranches, in order:
+
+1. **Isolation + Beta** (in flight): managed-root-only discovery, interactive rows,
+   Beta marks on both Extensions surfaces.
+2. **Protocol spike**: bundle upstream extHost JS (VS Code 1.151 checkout, patches
+   under `fork/exthost-patches/`) on Bun; implement upstream PersistentProtocol
+   framing + rpc proxy ids in `crates/fork/src/bridge.rs` behind the existing
+   palette entry point; unsupported services return loud errors, not no-ops.
+   Done when: fixture + Tyriar still pass through the real protocol.
+3. **MainThread services, one per tranche** (each forge-reviewed + live-tested):
+   commands → documents/editors sync → configuration (registry + layers) →
+   files (`workspace.fs`) → storage/memento → messages/quick-pick/input →
+   diagnostics publisher (design parked in M3c report) → providers
+   (completion/hover/definition/…) → status bar/output → tree views → webviews.
+   Gate: upstream `vscode-api-tests` subsets runnable per service.
+4. **Contribution rendering**: extension menus/keybindings/themes/icons mapped to
+   Zed equivalents where a surface exists; everything else stays explicitly
+   unsupported (Beta copy says so).
+
+Non-goals: Microsoft Marketplace (terms), VS Code workbench UI port, syncing with
+a real VS Code install's extension folder.
 
 ## Rules for every item above
 

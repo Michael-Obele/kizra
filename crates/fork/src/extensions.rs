@@ -7,7 +7,8 @@
 //!
 //! Remote installs write only under [`managed_root`], which is one of the
 //! discovery roots in `crate::vscode`. Uninstall refuses to touch anything
-//! outside that root, so extensions managed by VS Code itself stay read-only.
+//! outside that root, so extensions in directories pointed to by
+//! `KIZRA_VSCODE_EXTENSIONS_DIR` cannot be uninstalled from here.
 
 use std::collections::HashSet;
 use std::io::Write as _;
@@ -87,7 +88,7 @@ pub struct InstalledExtension {
     pub version: Option<String>,
     pub dir: PathBuf,
     /// `true` when the extension lives under [`managed_root`] and Kizra may
-    /// disable or uninstall it.
+    /// uninstall it. Enable/disable applies in Kizra for any extension.
     pub managed: bool,
     pub enabled: bool,
 }
@@ -99,13 +100,17 @@ pub struct InstalledExtensionRow {
     pub id: String,
     pub title: String,
     pub subtitle: String,
-    /// `Kizra-managed` for extensions Kizra may disable/uninstall, else
-    /// `Managed by VS Code`.
+    /// `Kizra-managed` for extensions in Kizra's own store, else
+    /// `External path` for directories pointed to by
+    /// `KIZRA_VSCODE_EXTENSIONS_DIR`.
     pub badge_label: &'static str,
     pub managed: bool,
     pub enabled: bool,
-    /// Enable/Disable button label for managed rows; `None` for rows Kizra
-    /// does not manage (no buttons are offered for those).
+    /// Folder the extension was discovered in, for detail views.
+    pub dir: PathBuf,
+    /// Enable/Disable button label, offered for every row: the backend
+    /// honors enable/disable for any extension id. Only uninstall is
+    /// managed-only.
     pub toggle_label: Option<&'static str>,
 }
 
@@ -121,7 +126,7 @@ pub fn installed_extension_row(extension: InstalledExtension) -> InstalledExtens
         _ => extension.id.clone(),
     };
     InstalledExtensionRow {
-        toggle_label: extension.managed.then_some(if extension.enabled {
+        toggle_label: Some(if extension.enabled {
             "Disable"
         } else {
             "Enable"
@@ -129,11 +134,12 @@ pub fn installed_extension_row(extension: InstalledExtension) -> InstalledExtens
         badge_label: if extension.managed {
             "Kizra-managed"
         } else {
-            "Managed by VS Code"
+            "External path"
         },
         id: extension.id,
         title,
         subtitle,
+        dir: extension.dir,
         managed: extension.managed,
         enabled: extension.enabled,
     }
@@ -1383,14 +1389,16 @@ mod tests {
             id: "pub.other".to_string(),
             display_name: "Other Ext".to_string(),
             version: None,
-            dir: PathBuf::new(),
+            dir: PathBuf::from("/vscode-extensions/pub.other"),
             managed: false,
             enabled: true,
         });
         assert_eq!(external.title, "Other Ext");
         assert_eq!(external.subtitle, "pub.other");
-        assert_eq!(external.badge_label, "Managed by VS Code");
-        assert_eq!(external.toggle_label, None);
+        assert_eq!(external.badge_label, "External path");
+        // External rows get a toggle too; only uninstall stays managed-only.
+        assert_eq!(external.toggle_label, Some("Disable"));
+        assert_eq!(external.dir, PathBuf::from("/vscode-extensions/pub.other"));
 
         let rows = installed_extension_rows(vec![InstalledExtension {
             id: "pub.demo".to_string(),

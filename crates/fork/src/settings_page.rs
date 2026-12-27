@@ -1,5 +1,7 @@
 //! Registry of Kizra additions shown in the Settings window.
 
+use std::path::PathBuf;
+
 use gpui::{App, ReadGlobal as _};
 
 use crate::{
@@ -653,7 +655,7 @@ const FEATURES: [Feature; 23] = [
     Feature {
         id: "vscode_extensions_enabled",
         title: "VS Code Extension Host",
-        description: "Run VS Code extensions with Node.js 22 or newer.",
+        description: "Run VS Code extensions with Node.js 22 or newer. (beta)",
         is_enabled: vscode::enabled,
         set_enabled: vscode::set_enabled,
         options: VSCODE_EXTENSION_OPTIONS,
@@ -861,6 +863,7 @@ pub struct ExtensionRowData {
     pub version: Option<String>,
     pub managed: bool,
     pub enabled: bool,
+    pub dir: PathBuf,
     pub description: String,
 }
 
@@ -873,6 +876,7 @@ pub fn extension_rows(cx: &App) -> Vec<ExtensionRowData> {
             name: extension.display_name,
             id: extension.id,
             version: extension.version,
+            dir: extension.dir,
             managed: extension.managed,
             enabled: extension.enabled,
         })

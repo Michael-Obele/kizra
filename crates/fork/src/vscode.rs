@@ -269,6 +269,13 @@ pub fn set_extension_source(source: &str, cx: &mut App) -> bool {
     true
 }
 
+/// Roots Kizra discovers VS Code extensions from. Kizra keeps its own
+/// isolated extension store: extensions installed from Open VSX or a .vsix
+/// file land under the managed root, and only those (plus directories the
+/// user deliberately points to via `KIZRA_VSCODE_EXTENSIONS_DIR`) are
+/// listed or run. Extensions installed by VS Code or compatible editors
+/// under their home directories are never pulled in; install from Open VSX
+/// instead.
 pub(crate) fn extension_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(env_roots) = std::env::var_os("KIZRA_VSCODE_EXTENSIONS_DIR") {
@@ -287,21 +294,6 @@ pub(crate) fn extension_roots() -> Vec<PathBuf> {
         }
     }
     roots.push(paths::extensions_dir().join("vscode"));
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        let home = PathBuf::from(home);
-        roots.extend(
-            [
-                ".vscode/extensions",
-                ".vscode-insiders/extensions",
-                ".vscode-server/extensions",
-                ".vscode-oss/extensions",
-                ".cursor/extensions",
-                ".windsurf/extensions",
-            ]
-            .iter()
-            .map(|relative| home.join(relative)),
-        );
-    }
     roots
 }
 

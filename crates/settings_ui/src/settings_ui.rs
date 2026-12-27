@@ -5469,13 +5469,6 @@ const EXTENSION_ENABLED_OPTIONS: &[kizra_fork::settings_page::SettingsOption] = 
     },
 ];
 
-const EXTENSION_EXTERNAL_OPTIONS: &[kizra_fork::settings_page::SettingsOption] =
-    &[kizra_fork::settings_page::SettingsOption {
-        id: "external",
-        label: "External",
-        disabled: true,
-    }];
-
 const EXTENSIONS_TAB_OPTIONS: &[kizra_fork::settings_page::SettingsOption] = &[
     kizra_fork::settings_page::SettingsOption {
         id: "installed",
@@ -5499,7 +5492,8 @@ fn kizra_extensions_page(cx: &App, tab: &str) -> SettingsPage {
         id: "kizra_extensions_tab".into(),
         title: "Extensions".into(),
         description: Some(
-            "Installed on this machine, or browse VS Code extensions from Open VSX.".into(),
+            "Installed on this machine, or browse VS Code extensions from Open VSX. VS Code extension support is in beta: commands work, but provider-based features (completion, hover, diagnostics, webviews) are not yet wired up."
+                .into(),
         ),
         options: EXTENSIONS_TAB_OPTIONS.to_vec(),
         selected: tab,
@@ -5545,37 +5539,33 @@ fn kizra_extensions_page(cx: &App, tab: &str) -> SettingsPage {
                 .as_deref()
                 .map(|version| format!(" ({version})"))
                 .unwrap_or_default();
-            let (options, selected, on_select) = if row.managed {
-                let extension_id = row.id.clone();
-                (
-                    EXTENSION_ENABLED_OPTIONS.to_vec(),
-                    if row.enabled { "enabled" } else { "disabled" },
-                    Some(Arc::new(
-                        move |option_id: &str,
-                              _this: &mut SettingsWindow,
-                              _window: &mut Window,
-                              cx: &mut App| {
-                            kizra_fork::settings_page::set_extension_enabled(
-                                &extension_id,
-                                option_id == "enabled",
-                                cx,
-                            )
-                        },
-                    )
-                        as Arc<
-                            dyn Fn(&str, &mut SettingsWindow, &mut Window, &mut App) -> bool
-                                + Send
-                                + Sync,
-                        >),
+            let toggle_extension_id = row.id.clone();
+            let (options, selected, on_select) = (
+                EXTENSION_ENABLED_OPTIONS.to_vec(),
+                if row.enabled { "enabled" } else { "disabled" },
+                Some(Arc::new(
+                    move |option_id: &str,
+                          _this: &mut SettingsWindow,
+                          _window: &mut Window,
+                          cx: &mut App| {
+                        kizra_fork::settings_page::set_extension_enabled(
+                            &toggle_extension_id,
+                            option_id == "enabled",
+                            cx,
+                        )
+                    },
                 )
-            } else {
-                (EXTENSION_EXTERNAL_OPTIONS.to_vec(), "external", None)
-            };
+                    as Arc<
+                        dyn Fn(&str, &mut SettingsWindow, &mut Window, &mut App) -> bool
+                            + Send
+                            + Sync,
+                    >),
+            );
             let description = if row.managed {
                 format!("{}{}", row.id, version_suffix)
             } else {
                 format!(
-                    "{}{} — Managed by VS Code, read-only in Kizra",
+                    "{}{} — Outside Kizra's extension folder (pointed to by KIZRA_VSCODE_EXTENSIONS_DIR). Disabling here only affects Kizra.",
                     row.id, version_suffix
                 )
             };
@@ -5616,6 +5606,22 @@ fn kizra_extensions_page(cx: &App, tab: &str) -> SettingsPage {
                                 );
                             }
                         }
+                    }),
+                }));
+            } else {
+                let dir = row.dir.clone();
+                let folder_description = if dir.as_os_str().is_empty() {
+                    format!("{}{}", row.id, version_suffix)
+                } else {
+                    dir.display().to_string()
+                };
+                items.push(SettingsPageItem::ActionLink(ActionLink {
+                    title: "Extension folder".into(),
+                    description: Some(folder_description.into()),
+                    button_text: "Open folder".into(),
+                    files: USER,
+                    on_click: Arc::new(move |_this, _window, cx| {
+                        cx.open_url(&format!("file://{}", dir.display()));
                     }),
                 }));
             }
