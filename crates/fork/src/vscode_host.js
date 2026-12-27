@@ -129,6 +129,28 @@ function assertWorkspacePath(fsPath) {
   }
 }
 
+async function assertWorkspacePathCanonical(fsPath) {
+  assertWorkspacePath(fsPath);
+  if (!workspaceRoot) return;
+  let canonicalRoot;
+  let canonicalTarget;
+  try {
+    canonicalRoot = await fs.promises.realpath(workspaceRoot);
+  } catch (err) {
+    return;
+  }
+  try {
+    canonicalTarget = await fs.promises.realpath(fsPath);
+  } catch (err) {
+    // Target does not exist yet; the subsequent stat/read will surface
+    // the real error. Lexical containment above already passed.
+    return;
+  }
+  if (canonicalTarget !== canonicalRoot && !canonicalTarget.startsWith(canonicalRoot + path.sep)) {
+    throw new Error('Kizra: workspace path is outside the open folder');
+  }
+}
+
 function formatFileSizeError() {
   return new Error('Kizra: file is too large to open');
 }
@@ -176,6 +198,11 @@ class Range {
     } else {
       this.start = new Position(0, 0);
       this.end = new Position(0, 0);
+    }
+    if (this.start.isAfter(this.end)) {
+      const swapped = this.start;
+      this.start = this.end;
+      this.end = swapped;
     }
   }
   with(start, end) {
@@ -228,6 +255,142 @@ class Selection extends Range {
   get isReversed() {
     return this.active.isBefore(this.anchor);
   }
+  get isSingleLine() {
+    return this.start.line === this.end.line;
+  }
+}
+
+function stripLineBreak(line) {
+  return line.endsWith('\r') ? line.slice(0, -1) : line;
+}
+
+function clampPosition(position, rawLines) {
+  const lineCount = rawLines.length;
+  let line = position && typeof position.line === 'number' ? position.line : 0;
+  let character = position && typeof position.character === 'number' ? position.character : 0;
+  if (!Number.isFinite(line)) line = 0;
+  if (!Number.isFinite(character)) character = 0;
+  line = Math.max(0, Math.min(Math.trunc(line), lineCount - 1));
+  const maxCharacter = stripLineBreak(rawLines[line]).length;
+  character = Math.max(0, Math.min(Math.trunc(character), maxCharacter));
+  return new Position(line, character);
+}
+
+function computeLines(text) {
+  const rawLines = text.split('\n');
+  const lineStarts = [0];
+  for (let i = 0; i < rawLines.length - 1; i++) {
+    lineStarts.push(lineStarts[i] + rawLines[i].length + 1);
+  }
+  return { rawLines, lineStarts };
+}
+
+function makeTextDocument(spec) {
+  const uri = spec.uri || Uri.file(spec.fileName || '');
+  const fileName = spec.fileName || fsPathOf(uri);
+  // Mutable working text: `TextEditor.edit()` applies its ops here so a
+  // second `edit()` in the same command sees (and offsets against) the
+  // post-first-edit text, matching the sequential frames Rust applies.
+  const state = computeLines(
+    String(spec.text === undefined || spec.text === null ? '' : spec.text),
+  );
+  state.text = String(spec.text === undefined || spec.text === null ? '' : spec.text);
+  const document = {
+    uri,
+    fileName,
+    languageId: spec.languageId || 'plaintext',
+    version: spec.version === undefined ? 1 : spec.version,
+    lineCount: state.rawLines.length,
+    isDirty: false,
+    isUntitled: uri.scheme === 'untitled',
+    _setText(newText) {
+      state.text = String(newText);
+      const recomputed = computeLines(state.text);
+      state.rawLines = recomputed.rawLines;
+      state.lineStarts = recomputed.lineStarts;
+      document.lineCount = state.rawLines.length;
+      document.version += 1;
+    },
+    offsetAt(position) {
+      const clamped = clampPosition(position, state.rawLines);
+      return state.lineStarts[clamped.line] + clamped.character;
+    },
+    positionAt(offset) {
+      let target = typeof offset === 'number' && Number.isFinite(offset) ? Math.trunc(offset) : 0;
+      target = Math.max(0, Math.min(target, state.text.length));
+      let line = 0;
+      for (let i = 0; i < state.lineStarts.length; i++) {
+        if (state.lineStarts[i] <= target) line = i;
+        else break;
+      }
+      const character = Math.min(target - state.lineStarts[line], stripLineBreak(state.rawLines[line]).length);
+      return new Position(line, character);
+    },
+    validatePosition(position) {
+      return clampPosition(position, state.rawLines);
+    },
+    validateRange(range) {
+      const start = clampPosition(range && range.start, state.rawLines);
+      const end = clampPosition(range && range.end, state.rawLines);
+      return start.isAfter(end) ? new Range(end, start) : new Range(start, end);
+    },
+    lineAt(line) {
+      if (typeof line !== 'number' || !Number.isFinite(line) || line < 0 || line >= state.rawLines.length) {
+        throw new Error('Illegal value ' + line);
+      }
+      const lineNumber = Math.trunc(line);
+      const lineText = stripLineBreak(state.rawLines[lineNumber]);
+      const firstNonWhitespaceCharacterIndex = lineText.length - lineText.trimStart().length;
+      return {
+        lineNumber,
+        text: lineText,
+        range: new Range(lineNumber, 0, lineNumber, lineText.length),
+        firstNonWhitespaceCharacterIndex,
+        isEmptyOrWhitespace: lineText.trim().length === 0,
+      };
+    },
+    getText(range) {
+      if (!range) return state.text;
+      const start = document.offsetAt(range.start);
+      const end = document.offsetAt(range.end);
+      return state.text.slice(Math.min(start, end), Math.max(start, end));
+    },
+    save: async () => false,
+  };
+  return document;
+}
+
+function parseActiveEditorEnv() {
+  const filePath = process.env.KIZRA_VSCODE_ACTIVE_EDITOR_FILE;
+  if (!filePath) return undefined;
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return undefined;
+    if (typeof parsed.fileName !== 'string' || typeof parsed.text !== 'string') return undefined;
+    return parsed;
+  } catch (err) {
+    process.stderr.write('Invalid KIZRA_VSCODE_ACTIVE_EDITOR_FILE: ' + String(err) + '\n');
+    return undefined;
+  }
+}
+
+function makeSelectionFromEnvValue(selectionValue) {
+  const selection = selectionValue && typeof selectionValue === 'object' ? selectionValue : {};
+  const toPosition = (value) => new Position(
+    value && typeof value.line === 'number' ? value.line : 0,
+    value && typeof value.character === 'number' ? value.character : 0,
+  );
+  const anchor = toPosition(selection.anchor);
+  const active = toPosition(selection.active);
+  return new Selection(anchor, active);
+}
+
+function makeSelectionsFromEnv(env) {
+  if (env && Array.isArray(env.selections) && env.selections.length > 0) {
+    return env.selections.slice(0, 16).map(makeSelectionFromEnvValue);
+  }
+  return [makeSelectionFromEnvValue(env && env.selection)];
 }
 
 const StatusBarAlignment = { Left: 1, Right: 2 };
@@ -429,6 +592,69 @@ const window = {
   },
 };
 
+const activeEditorEnv = parseActiveEditorEnv();
+if (activeEditorEnv) {
+  const activeDocument = makeTextDocument({
+    uri: Uri.file(activeEditorEnv.fileName),
+    fileName: activeEditorEnv.fileName,
+    languageId: typeof activeEditorEnv.languageId === 'string' && activeEditorEnv.languageId
+      ? activeEditorEnv.languageId
+      : 'plaintext',
+    text: activeEditorEnv.text,
+    version: 1,
+  });
+  const activeSelections = makeSelectionsFromEnv(activeEditorEnv);
+  const activeTextEditor = {
+    document: activeDocument,
+    selection: activeSelections[0],
+    selections: activeSelections,
+    options: {},
+    viewColumn: 1,
+    edit: async (callback) => {
+      const ops = [];
+      const toOffsets = (range) => {
+        const rangeStart = activeDocument.offsetAt(range.start);
+        const rangeEnd = activeDocument.offsetAt(range.end);
+        return {
+          start: Math.min(rangeStart, rangeEnd),
+          end: Math.max(rangeStart, rangeEnd),
+        };
+      };
+      const builder = {
+        replace(range, text) {
+          const offsets = toOffsets(range);
+          ops.push({ start: offsets.start, end: offsets.end, text: String(text) });
+        },
+        insert(position, text) {
+          const offset = activeDocument.offsetAt(position);
+          ops.push({ start: offset, end: offset, text: String(text) });
+        },
+        delete(range) {
+          const offsets = toOffsets(range);
+          ops.push({ start: offsets.start, end: offsets.end, text: '' });
+        },
+      };
+      await callback(builder);
+      ops.sort((a, b) => (a.start - b.start) || (a.end - b.end));
+      send({ type: 'edits', fileName: activeDocument.fileName, edits: ops });
+      // Apply the ops to the working document (descending, UTF-16
+      // slicing) so a subsequent edit() offsets against the new text.
+      let updatedText = activeDocument.getText();
+      for (let i = ops.length - 1; i >= 0; i--) {
+        const op = ops[i];
+        updatedText = updatedText.slice(0, op.start) + op.text + updatedText.slice(op.end);
+      }
+      activeDocument._setText(updatedText);
+      return true;
+    },
+    revealRange() {},
+    show() {},
+    hide() {},
+  };
+  window.activeTextEditor = activeTextEditor;
+  window.visibleTextEditors = [activeTextEditor];
+}
+
 const workspace = {
   workspaceFolders: workspaceRoot
     ? [{ uri: Uri.file(workspaceRoot), name: path.basename(workspaceRoot), index: 0 }]
@@ -479,7 +705,7 @@ const workspace = {
   fs: {
     async readFile(uri) {
       const fsPath = fsPathOf(uri);
-      assertWorkspacePath(fsPath);
+      await assertWorkspacePathCanonical(fsPath);
       const info = await fs.promises.stat(fsPath);
       if (info.size > 10 * 1024 * 1024) throw formatFileSizeError();
       return fs.promises.readFile(fsPath);
@@ -489,13 +715,13 @@ const workspace = {
     },
     async stat(uri) {
       const fsPath = fsPathOf(uri);
-      assertWorkspacePath(fsPath);
+      await assertWorkspacePathCanonical(fsPath);
       const info = await fs.promises.stat(fsPath);
       return { type: info.isDirectory() ? 2 : 1, ctime: 0, mtime: 0, size: info.size };
     },
     async readDirectory(uri) {
       const fsPath = fsPathOf(uri);
-      assertWorkspacePath(fsPath);
+      await assertWorkspacePathCanonical(fsPath);
       const entries = await fs.promises.readdir(fsPath, { withFileTypes: true });
       return entries.map((entry) => [entry.name, entry.isDirectory() ? 2 : 1]);
     },
@@ -503,30 +729,31 @@ const workspace = {
   async openTextDocument(uriOrPath) {
     const uri = typeof uriOrPath === 'string' ? Uri.file(uriOrPath) : uriOrPath;
     const fsPath = fsPathOf(uri);
+    assertWorkspacePath(fsPath);
+    if (activeEditorEnv && fsPath === activeEditorEnv.fileName) {
+      return makeTextDocument({
+        uri,
+        fileName: fsPath,
+        languageId: typeof activeEditorEnv.languageId === 'string' && activeEditorEnv.languageId
+          ? activeEditorEnv.languageId
+          : 'plaintext',
+        text: activeEditorEnv.text,
+        version: 1,
+      });
+    }
+    await assertWorkspacePathCanonical(fsPath);
     const info = await fs.promises.stat(fsPath);
     if (info.size > 10 * 1024 * 1024) throw formatFileSizeError();
-    let lineCount = 0;
-    try {
-      const content = await fs.promises.readFile(fsPath, 'utf8');
-      lineCount = content.split('\n').length;
-    } catch (err) {
-      process.stderr.write('openTextDocument failed: ' + String(err) + '\n');
-    }
-    return {
+    const content = await fs.promises.readFile(fsPath, 'utf8');
+    // languageId stays 'plaintext': guessing from extension is deliberately
+    // out of scope for this one-shot host (see extension-live-test-2).
+    return makeTextDocument({
       uri,
       fileName: fsPath,
       languageId: 'plaintext',
-      lineCount,
-      getText: async () => {
-        const current = await fs.promises.stat(fsPath);
-        if (current.size > 10 * 1024 * 1024) throw formatFileSizeError();
-        return fs.promises.readFile(fsPath, 'utf8');
-      },
-      save: async () => false,
-      isDirty: false,
-      isUntitled: false,
+      text: content,
       version: 1,
-    };
+    });
   },
 };
 
@@ -656,6 +883,88 @@ Module._load = function (request, parent, isMain) {
   if (request === 'vscode') return vscode;
   return originalLoad.apply(this, arguments);
 };
+
+// Bun support: Bun ignores Module._load overrides for extension entries loaded
+// after this host starts, so additionally resolve/serving 'vscode' through a
+// shim file on disk:
+// - CJS `require('vscode')`: Module._resolveFilename override returning the
+//   shim path, plus require.cache seeding. (Module._load is a no-op for this
+//   in Bun; the resolve hook is only installed when Bun is detected so the
+//   Node path above stays untouched.)
+// - ESM `import 'vscode'` under Bun: Bun.plugin onResolve.
+// Node ESM `import 'vscode'` remains unsupported: Node's ESM loader never
+// consults Module._load/_resolveFilename, so ESM extensions need a persistent
+// or next-generation host; this is documented here rather than papered over.
+const isBunRuntime = typeof Bun !== 'undefined' && !!Bun.plugin;
+if (isBunRuntime) {
+  try {
+    globalThis.__KIZRA_VSCODE_SHIM__ = vscode;
+    const shimContent = "'use strict';\nmodule.exports = globalThis.__KIZRA_VSCODE_SHIM__;\n";
+    const writeShimInDir = (dir) => {
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const randomSuffix = Math.random().toString(36).slice(2, 10);
+        const candidatePath = path.join(
+          dir,
+          '__kizra_vscode_shim_' + process.pid + '_' + attempt + '_' + randomSuffix + '.cjs',
+        );
+        try {
+          fs.writeFileSync(candidatePath, shimContent, { flag: 'wx', mode: 0o600 });
+          return candidatePath;
+        } catch (err) {
+          if (err && err.code === 'EEXIST') continue;
+          throw err;
+        }
+      }
+      throw new Error('Kizra: could not write vscode shim (name collisions)');
+    };
+    let shimPath;
+    // Preferred: a fresh private mkdtemp dir per run, so no other local
+    // user/process can plant or swap the shim between write and load.
+    try {
+      const privateShimDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'kizra-vscode-shim-'));
+      shimPath = writeShimInDir(privateShimDir);
+    } catch (primaryErr) {
+      let hostDir;
+      if (typeof __filename !== 'undefined' && __filename) {
+        hostDir = path.dirname(__filename);
+      } else {
+        hostDir = require('os').tmpdir();
+      }
+      try {
+        shimPath = writeShimInDir(hostDir);
+      } catch (secondaryErr) {
+        shimPath = writeShimInDir(require('os').tmpdir());
+      }
+    }
+    const originalResolveFilename = Module._resolveFilename;
+    Module._resolveFilename = function (request, ...rest) {
+      if (request === 'vscode') return shimPath;
+      return originalResolveFilename.call(this, request, ...rest);
+    };
+    try {
+      const shimModule = new Module(shimPath);
+      shimModule.filename = shimPath;
+      shimModule.paths = Module._nodeModulePaths(path.dirname(shimPath));
+      shimModule.exports = vscode;
+      shimModule.loaded = true;
+      require.cache[shimPath] = shimModule;
+    } catch (err) {
+      process.stderr.write('Failed to seed vscode shim in require.cache: ' + String(err) + '\n');
+    }
+    try {
+      Bun.plugin({
+        name: 'kizra-vscode-shim',
+        setup(build) {
+          build.onResolve({ filter: /^vscode$/ }, () => ({ path: shimPath }));
+        },
+      });
+    } catch (err) {
+      process.stderr.write('Failed to register Bun vscode plugin: ' + String(err) + '\n');
+    }
+  } catch (err) {
+    process.stderr.write('Bun vscode shim setup failed: ' + String(err) + '\n');
+  }
+}
 
 function createMemento() {
   const values = new Map();

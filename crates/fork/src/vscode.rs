@@ -6,10 +6,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use clock::Global as BufferVersion;
 use command_palette_hooks::{
     CommandInterceptItem, CommandInterceptResult, GlobalCommandPaletteInterceptor,
 };
+use editor::Editor;
 use gpui::{Action, AnyWindowHandle, App, AppContext as _, Global, Task, WeakEntity};
+use language::{File as _, LocalFile as _};
+use project::ProjectPath;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
@@ -38,6 +42,9 @@ const MAX_EXTENSION_SCAN: usize = 2000;
 const MAX_HOST_SCRIPT_BYTES: u64 = 1024 * 1024;
 const MAX_NAME_CHARS: usize = 128;
 const MAX_COMMAND_ID_CHARS: usize = 256;
+const MAX_ACTIVE_EDITOR_BYTES: usize = 10 * 1024 * 1024;
+const MAX_HOST_EDITS: usize = 100;
+const MAX_HOST_SELECTIONS: usize = 16;
 
 static HOST_SCRIPT_WRITE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -103,6 +110,37 @@ enum HostRun {
 struct HostOutcome {
     messages: Vec<(String, String)>,
     result: Option<String>,
+    /// One frame per `edit()` call in the host, in emission order. Each
+    /// frame's ranges are UTF-16 code-unit offsets against the document
+    /// text as it was when that `edit()` ran.
+    frames: Vec<HostEditFrame>,
+}
+
+#[derive(Debug, Clone)]
+struct HostEditFrame {
+    file_name: Option<String>,
+    edits: Vec<HostEdit>,
+}
+
+#[derive(Debug, Clone)]
+struct HostEdit {
+    /// UTF-16 code-unit offset (VS Code `TextDocument.offsetAt` semantics).
+    start: usize,
+    /// UTF-16 code-unit offset (VS Code `TextDocument.offsetAt` semantics).
+    end: usize,
+    text: String,
+}
+
+/// Snapshot of the active editor captured at spawn time. `version` is
+/// compared against the buffer's version when the host's edits come back;
+/// a mismatch means the buffer moved under the one-shot host and its
+/// offsets no longer describe the current text.
+#[derive(Clone)]
+struct ActiveCapture {
+    project_path: ProjectPath,
+    file_name: String,
+    version: BufferVersion,
+    json: String,
 }
 
 #[derive(Deserialize)]
@@ -112,6 +150,16 @@ struct HostEvent {
     level: Option<String>,
     message: Option<String>,
     result: Option<String>,
+    #[serde(rename = "fileName")]
+    file_name: Option<String>,
+    edits: Option<Vec<RawHostEdit>>,
+}
+
+#[derive(Deserialize)]
+struct RawHostEdit {
+    start: usize,
+    end: usize,
+    text: String,
 }
 
 #[derive(Deserialize)]
@@ -630,33 +678,343 @@ fn run_extension_command(action: RunVsCodeExtensionCommand, cx: &mut App) {
     };
 
     let window = cx.active_window();
-    let workspace_root = window.and_then(|window| {
-        window
-            .update(cx, |_, window, cx| {
-                Workspace::for_window(window, cx).and_then(|workspace| {
+    let (workspace_root, active_capture) = window
+        .and_then(|window| {
+            window
+                .update(cx, |_, window, cx| {
+                    let workspace = Workspace::for_window(window, cx)?;
                     let project = workspace.read(cx).project().clone();
-                    project
+                    let workspace_root = project
                         .read(cx)
                         .worktrees(cx)
                         .next()
-                        .map(|tree| tree.read(cx).abs_path().to_path_buf())
+                        .map(|tree| tree.read(cx).abs_path().to_path_buf());
+                    let active_capture = capture_active_editor(&workspace, cx);
+                    Some((workspace_root, active_capture))
                 })
-            })
-            .ok()
-            .flatten()
-    });
+                .ok()
+                .flatten()
+        })
+        .unwrap_or_default();
 
     let executor = cx.background_executor().clone();
     let extension_dir = action.extension_dir;
     let command_id = action.command_id;
+    let active_editor_json = active_capture.as_ref().map(|capture| capture.json.clone());
     let task = cx.background_spawn(async move {
-        run_host(extension_dir, command_id, workspace_root, executor).await
+        run_host(
+            extension_dir,
+            command_id,
+            workspace_root,
+            active_editor_json,
+            executor,
+        )
+        .await
     });
     cx.spawn(async move |cx| {
         let outcome = task.await;
+        if let Ok(outcome) = &outcome
+            && !outcome.frames.is_empty()
+        {
+            apply_host_frames(window.clone(), active_capture.as_ref(), &outcome.frames, cx).await;
+        }
         cx.update(|cx| show_outcome(cx, window, command_title, outcome));
     })
     .detach();
+}
+
+/// Maps a Zed language name to the VS Code `languageId` extensions expect.
+fn vscode_language_id(zed_name: &str) -> &'static str {
+    match zed_name {
+        "Plain Text" => "plaintext",
+        "Shell Script" => "shellscript",
+        "TypeScript" => "typescript",
+        "TSX" => "typescriptreact",
+        "JavaScript" => "javascript",
+        "JSX" => "javascriptreact",
+        "Rust" => "rust",
+        "Python" => "python",
+        "Markdown" => "markdown",
+        "JSON" => "json",
+        "HTML" => "html",
+        "CSS" => "css",
+        "SCSS" => "scss",
+        "C" => "c",
+        "C++" => "cpp",
+        "Go" => "go",
+        "Java" => "java",
+        "Ruby" => "ruby",
+        "PHP" => "php",
+        "Lua" => "lua",
+        "Perl" => "perl",
+        "R" => "r",
+        "SQL" => "sql",
+        "Vue" => "vue",
+        "YAML" => "yaml",
+        "TOML" => "toml",
+        "Diff" => "diff",
+        "Dockerfile" => "dockerfile",
+        _ => "plaintext",
+    }
+}
+
+/// Converts a UTF-16 code-unit offset into `text` to a byte offset.
+/// Returns `None` when the offset falls inside a surrogate pair or past
+/// the end of the text.
+fn utf16_offset_to_byte_offset(text: &str, utf16_offset: usize) -> Option<usize> {
+    let mut utf16_units_seen = 0usize;
+    for (byte_offset, ch) in text.char_indices() {
+        if utf16_units_seen == utf16_offset {
+            return Some(byte_offset);
+        }
+        if utf16_units_seen > utf16_offset {
+            return None;
+        }
+        let ch_utf16_len = ch.len_utf16();
+        if utf16_offset > utf16_units_seen && utf16_offset < utf16_units_seen + ch_utf16_len {
+            return None;
+        }
+        utf16_units_seen += ch_utf16_len;
+    }
+    if utf16_units_seen == utf16_offset {
+        Some(text.len())
+    } else {
+        None
+    }
+}
+
+/// Applies edits whose ranges are UTF-16 code-unit offsets into `text`
+/// (VS Code semantics), rejecting the whole batch (returns `None`) when
+/// any offset splits a surrogate pair, is out of range, or any ranges
+/// overlap / precede the previous edit. Edits must arrive sorted by
+/// UTF-16 `start`.
+fn apply_edits_to_text(text: &str, edits: &[(usize, usize, String)]) -> Option<String> {
+    let mut byte_edits: Vec<(usize, usize, &str)> = Vec::with_capacity(edits.len());
+    for (start, end, replacement) in edits {
+        let byte_start = utf16_offset_to_byte_offset(text, *start)?;
+        let byte_end = utf16_offset_to_byte_offset(text, *end)?;
+        byte_edits.push((byte_start, byte_end, replacement));
+    }
+    let mut previous_end: Option<usize> = None;
+    for (start, end, _) in &byte_edits {
+        if start > end || *end > text.len() {
+            return None;
+        }
+        if let Some(previous_end) = previous_end
+            && *start < previous_end
+        {
+            return None;
+        }
+        previous_end = Some(*end);
+    }
+    let mut result = text.to_string();
+    for (start, end, replacement) in byte_edits.iter().rev() {
+        result.replace_range(*start..*end, replacement);
+    }
+    Some(result)
+}
+
+/// Captures the active editor (singleton buffer) for the VS Code host:
+/// the snapshot JSON handed over via a private temp file, plus the
+/// [`ProjectPath`] and buffer version used to bind and gate the host's
+/// returned edits. `None` when there is no singleton editor buffer to
+/// share (host then runs with no `window.activeTextEditor`).
+///
+/// Selection `character` values are UTF-16 code units, matching VS Code:
+/// editor points are normalized through the text snapshot and converted
+/// with `point_to_point_utf16`.
+fn capture_active_editor(workspace: &Entity<Workspace>, cx: &mut App) -> Option<ActiveCapture> {
+    let editor = workspace.read(cx).active_item(cx)?.act_as::<Editor>(cx)?;
+    // `update` (not `read`) so `display_snapshot(&mut App)` can run while the
+    // editor borrow is live.
+    editor.update(cx, |editor_ref, cx| {
+        let Some(buffer_entity) = editor_ref.buffer().read(cx).as_singleton() else {
+            log::warn!(
+                "kizra-fork: active editor buffer is not a singleton; no active editor for VS Code host"
+            );
+            return None;
+        };
+        let buffer = buffer_entity.read(cx);
+        let file = buffer.file()?;
+        let file_name = file.as_local()?.abs_path(cx);
+        let language_snapshot = buffer.snapshot();
+        let buffer_text = language_snapshot.text();
+        if buffer_text.len() > MAX_ACTIVE_EDITOR_BYTES {
+            log::warn!(
+                "kizra-fork: active editor {} exceeds {} bytes; not sharing it with VS Code host",
+                file_name.display(),
+                MAX_ACTIVE_EDITOR_BYTES
+            );
+            return None;
+        }
+        let zed_language_name = buffer.language().map(|language| language.name());
+        let language_id = match &zed_language_name {
+            Some(zed_language_name) => vscode_language_id(zed_language_name.as_ref()),
+            None => "plaintext",
+        };
+        let text_snapshot = &language_snapshot.text;
+        let display_snapshot = editor_ref.display_snapshot(cx);
+        let mut selections_json = Vec::new();
+        let mut first_selection_json = None;
+        for selection in editor_ref
+            .selections
+            .all::<text::Point>(&display_snapshot)
+            .into_iter()
+            .take(MAX_HOST_SELECTIONS)
+        {
+            let anchor_offset = text_snapshot.point_to_offset(selection.tail());
+            let active_offset = text_snapshot.point_to_offset(selection.head());
+            let anchor_point = text_snapshot.offset_to_point(anchor_offset);
+            let active_point = text_snapshot.offset_to_point(active_offset);
+            let anchor_utf16 = text_snapshot.point_to_point_utf16(anchor_point);
+            let active_utf16 = text_snapshot.point_to_point_utf16(active_point);
+            let selection_json = serde_json::json!({
+                "anchor": { "line": anchor_utf16.row, "character": anchor_utf16.column },
+                "active": { "line": active_utf16.row, "character": active_utf16.column },
+            });
+            if first_selection_json.is_none() {
+                first_selection_json = Some(selection_json.clone());
+            }
+            selections_json.push(selection_json);
+        }
+        let first_selection_json = first_selection_json?;
+        let project_path = ProjectPath {
+            worktree_id: file.worktree_id(cx),
+            path: file.path().clone(),
+        };
+        Some(ActiveCapture {
+            project_path,
+            file_name: file_name.to_string_lossy().into_owned(),
+            version: language_snapshot.version().clone(),
+            json: serde_json::json!({
+                "fileName": file_name.to_string_lossy(),
+                "languageId": language_id,
+                "text": buffer_text,
+                "selection": first_selection_json,
+                "selections": selections_json,
+            })
+            .to_string(),
+        })
+    })
+}
+
+async fn apply_host_frames(
+    window: Option<AnyWindowHandle>,
+    capture: Option<&ActiveCapture>,
+    frames: &[HostEditFrame],
+    cx: &mut gpui::AsyncApp,
+) {
+    let Some(capture) = capture else {
+        log::warn!(
+            "kizra-fork: VS Code extension sent edit frames but no active editor was captured; ignoring them"
+        );
+        return;
+    };
+    let Some(window_handle) = window else {
+        log::warn!("kizra-fork: no window to apply VS Code extension edits");
+        return;
+    };
+    let open_task = cx.update(|cx| {
+        window_handle
+            .update(cx, |_, window, cx| {
+                let workspace = Workspace::for_window(window, cx)?;
+                let project = workspace.read(cx).project().clone();
+                Some(project.update(cx, |project, cx| {
+                    project.open_buffer(capture.project_path.clone(), cx)
+                }))
+            })
+            .ok()
+            .flatten()
+    });
+    let Some(open_task) = open_task else {
+        log::warn!(
+            "kizra-fork: could not resolve VS Code extension edits target {}",
+            capture.file_name
+        );
+        return;
+    };
+    let buffer = match open_task.await {
+        Ok(buffer) => buffer,
+        Err(error) => {
+            log::warn!(
+                "kizra-fork: failed to open buffer for VS Code extension edits to {}: {error}",
+                capture.file_name
+            );
+            return;
+        }
+    };
+
+    // Version gate: only the first frame is checked against the captured
+    // snapshot version. Later frames were computed by the host against
+    // the text produced by earlier frames, so they apply sequentially
+    // against the evolving buffer text below.
+    let mut version_checked = false;
+    let mut applied_frames = 0usize;
+    for frame in frames {
+        match frame.file_name.as_deref() {
+            Some(file_name) if file_name == capture.file_name => {}
+            Some(file_name) => {
+                log::warn!(
+                    "kizra-fork: ignoring VS Code extension edits for {file_name}; only the captured active editor {} may be edited",
+                    capture.file_name
+                );
+                continue;
+            }
+            None => {
+                log::warn!("kizra-fork: ignoring VS Code extension edits without fileName");
+                continue;
+            }
+        }
+        if frame.edits.len() > MAX_HOST_EDITS {
+            log::warn!(
+                "kizra-fork: VS Code extension sent {} edits in one frame for {}; rejecting that frame whole",
+                frame.edits.len(),
+                capture.file_name
+            );
+            continue;
+        }
+        if !version_checked {
+            version_checked = true;
+            let current_version =
+                buffer.update(cx, |buffer, _cx| buffer.snapshot().version().clone());
+            if current_version != capture.version {
+                log::warn!(
+                    "kizra-fork: VS Code extension edits rejected for {}; buffer changed since capture",
+                    capture.file_name
+                );
+                return;
+            }
+        }
+        let utf16_edits: Vec<(usize, usize, String)> = frame
+            .edits
+            .iter()
+            .map(|edit| (edit.start, edit.end, edit.text.clone()))
+            .collect();
+        let applied = buffer.update(cx, |buffer, cx| {
+            let current_text = buffer.snapshot().text();
+            let Some(new_text) = apply_edits_to_text(&current_text, &utf16_edits) else {
+                return false;
+            };
+            let full_range = 0..current_text.len();
+            buffer
+                .edit(vec![(full_range, new_text)], None, cx)
+                .is_some()
+        });
+        if applied {
+            applied_frames += 1;
+        } else {
+            log::warn!(
+                "kizra-fork: rejected VS Code extension edit frame for {} (invalid UTF-16 ranges)",
+                capture.file_name
+            );
+        }
+    }
+    if applied_frames > 0 {
+        log::info!(
+            "kizra-fork: applied {applied_frames} VS Code extension edit frame(s) to {}",
+            capture.file_name
+        );
+    }
 }
 
 async fn read_optional_pipe<R: AsyncRead + Unpin>(
@@ -745,23 +1103,166 @@ fn kill_host_process(child: &mut smol::process::Child, pid: u32) {
     }
 }
 
-async fn run_host(
-    extension_dir: String,
-    command_id: String,
-    workspace_root: Option<PathBuf>,
-    executor: gpui::BackgroundExecutor,
-) -> Result<HostOutcome, String> {
+struct HostRuntime {
+    path: PathBuf,
+    kind: &'static str,
+}
+
+/// Prefers `bun` (any 1.x) on the sanitized PATH — the host's Bun shim
+/// support makes ESM extensions work there — and falls back to Node >= 22.
+async fn find_host_runtime() -> Result<HostRuntime, String> {
+    if let Some(search_path) = sanitized_path() {
+        for directory in std::env::split_paths(&search_path) {
+            let candidate = directory.join("bun");
+            let is_executable = candidate.is_file() && {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    candidate
+                        .metadata()
+                        .map(|meta| meta.permissions().mode() & 0o111 != 0)
+                        .unwrap_or(false)
+                }
+                #[cfg(not(unix))]
+                {
+                    true
+                }
+            };
+            if !is_executable {
+                continue;
+            }
+            let probe = Command::new(&candidate).arg("--version").output().await;
+            let accepted = match &probe {
+                Ok(output) if output.status.success() => {
+                    let version_text = String::from_utf8_lossy(&output.stdout);
+                    let version_text = version_text.trim().trim_start_matches('v');
+                    let major: u32 = version_text
+                        .split('.')
+                        .next()
+                        .and_then(|part| part.parse().ok())
+                        .unwrap_or(0);
+                    major == 1
+                }
+                _ => false,
+            };
+            if accepted {
+                log::info!(
+                    "kizra-fork: using Bun {} as VS Code extension host runtime",
+                    candidate.display()
+                );
+                return Ok(HostRuntime {
+                    path: candidate,
+                    kind: "bun",
+                });
+            }
+            break;
+        }
+    }
     let node = node_runtime::SystemNode::discover(None, sanitized_path())
         .await
         .map_err(|error| {
             format!(
-                "Node.js 22 or newer is required to run VS Code extensions: {}",
+                "Node.js 22 or newer (or Bun 1.x) is required to run VS Code extensions: {}",
                 truncate_chars(&error.to_string(), 240)
             )
         })?;
-    let script = write_host_script()?;
+    log::info!(
+        "kizra-fork: using Node {} as VS Code extension host runtime",
+        node.path().display()
+    );
+    Ok(HostRuntime {
+        path: node.path().to_path_buf(),
+        kind: "node",
+    })
+}
 
-    let mut std_command = std::process::Command::new(node.path());
+fn host_script_dir() -> PathBuf {
+    paths::data_dir().join("vscode-host")
+}
+
+fn ensure_host_script_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder
+            .create(dir)
+            .map_err(|error| format!("failed to create {}: {error}", dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+            .map_err(|error| format!("failed to create {}: {error}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Writes the active-editor snapshot JSON to a private `0600` temp file in
+/// the host-script dir (env vars have an OS size cap; files do not).
+fn write_active_editor_file(json: &str) -> Option<PathBuf> {
+    let dir = host_script_dir();
+    if let Err(error) = ensure_host_script_dir(&dir) {
+        log::warn!("kizra-fork: {error}; running VS Code host without active editor");
+        return None;
+    }
+    let counter = HOST_SCRIPT_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!("active-editor-{counter}.json"));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path)?;
+        file.write_all(json.as_bytes())?;
+        file.sync_all()
+    })();
+    match write_result {
+        Ok(()) => Some(path),
+        Err(error) => {
+            log::warn!(
+                "kizra-fork: failed to write active editor file {}: {error}; running VS Code host without active editor",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+fn remove_active_editor_file(path: Option<&Path>) {
+    if let Some(path) = path
+        && let Err(error) = std::fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!(
+            "kizra-fork: failed to remove active editor file {}: {error}",
+            path.display()
+        );
+    }
+}
+
+async fn run_host(
+    extension_dir: String,
+    command_id: String,
+    workspace_root: Option<PathBuf>,
+    active_editor_json: Option<String>,
+    executor: gpui::BackgroundExecutor,
+) -> Result<HostOutcome, String> {
+    let runtime = find_host_runtime().await?;
+    log::info!(
+        "kizra-fork: launching VS Code extension host via {} ({})",
+        runtime.kind,
+        runtime.path.display()
+    );
+    let script = write_host_script()?;
+    let active_editor_file = active_editor_json
+        .as_deref()
+        .and_then(write_active_editor_file);
+
+    let mut std_command = std::process::Command::new(&runtime.path);
     std_command
         .arg(&script)
         .arg(&extension_dir)
@@ -775,6 +1276,12 @@ async fn run_host(
                 .as_deref()
                 .unwrap_or_else(|| Path::new(&extension_dir)),
         );
+    if let Some(active_editor_file) = &active_editor_file {
+        std_command.env(
+            "KIZRA_VSCODE_ACTIVE_EDITOR_FILE",
+            active_editor_file.as_os_str(),
+        );
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -787,9 +1294,13 @@ async fn run_host(
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
 
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("failed to spawn VS Code extension host: {error}"))?;
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            remove_active_editor_file(active_editor_file.as_deref());
+            return Err(format!("failed to spawn VS Code extension host: {error}"));
+        }
+    };
     let child_pid = child.id();
     let stdout_reader = child.stdout.take();
     let stderr_reader = child.stderr.take();
@@ -824,7 +1335,7 @@ async fn run_host(
     })
     .await;
 
-    match run {
+    let result = match run {
         HostRun::TimedOut => {
             kill_host_process(&mut child, child_pid);
             Err(format!(
@@ -838,11 +1349,13 @@ async fn run_host(
             stdout,
             stderr,
         } => parse_host_output(success, &stdout, &stderr),
-    }
+    };
+    remove_active_editor_file(active_editor_file.as_deref());
+    result
 }
 
 fn write_host_script() -> Result<PathBuf, String> {
-    let dir = paths::data_dir().join("vscode-host");
+    let dir = host_script_dir();
     let path = dir.join("host.js");
     let current = {
         let mut options = std::fs::OpenOptions::new();
@@ -896,20 +1409,7 @@ fn write_host_script() -> Result<PathBuf, String> {
     if current == HOST_SCRIPT {
         return Ok(path);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder
-            .create(&dir)
-            .map_err(|error| format!("failed to create {}: {error}", dir.display()))?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(&dir)
-            .map_err(|error| format!("failed to create {}: {error}", dir.display()))?;
-    }
+    ensure_host_script_dir(&dir)?;
     let tmp = dir.join(format!(
         "host.js.{}.{}.tmp",
         std::process::id(),
@@ -948,6 +1448,7 @@ fn parse_host_output(success: bool, stdout: &str, stderr: &str) -> Result<HostOu
     let mut error: Option<String> = None;
     let mut result: Option<String> = None;
     let mut completed = false;
+    let mut frames: Vec<HostEditFrame> = Vec::new();
     for line in stdout.lines() {
         let Some(payload) = line.strip_prefix("@@KIZRA@@") else {
             continue;
@@ -993,6 +1494,21 @@ fn parse_host_output(success: bool, stdout: &str, stderr: &str) -> Result<HostOu
                     .filter(|result| !result.is_empty())
                     .map(|result| truncate_chars(&result, MAX_MESSAGE_CHARS));
             }
+            "edits" => {
+                if let Some(raw_edits) = event.edits {
+                    frames.push(HostEditFrame {
+                        file_name: event.file_name.clone(),
+                        edits: raw_edits
+                            .into_iter()
+                            .map(|raw_edit| HostEdit {
+                                start: raw_edit.start,
+                                end: raw_edit.end,
+                                text: raw_edit.text,
+                            })
+                            .collect(),
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -1012,7 +1528,11 @@ fn parse_host_output(success: bool, stdout: &str, stderr: &str) -> Result<HostOu
     if !completed {
         return Err("extension host exited without completing the command".to_string());
     }
-    Ok(HostOutcome { messages, result })
+    Ok(HostOutcome {
+        messages,
+        result,
+        frames,
+    })
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -1030,7 +1550,9 @@ fn show_outcome(
             "VS Code extension".to_string(),
             format!("{command_title}: {error}"),
         ),
-        Ok(HostOutcome { messages, result }) => {
+        Ok(HostOutcome {
+            messages, result, ..
+        }) => {
             let mut lines: Vec<String> = messages
                 .into_iter()
                 .map(|(level, message)| {
@@ -1229,6 +1751,130 @@ mod tests {
         assert_eq!(raw.publisher.as_deref(), Some("Pub"));
         assert_eq!(raw.display_name.as_deref(), Some("My Demo"));
         assert!(raw.contributes.is_some());
+    }
+
+    #[test]
+    fn test_apply_edits_to_text_applies_sorted_edits() {
+        let text = "banana\napple\ncherry\n";
+        let edits = vec![(0, 19, "apple\nbanana\ncherry".to_string())];
+        assert_eq!(
+            apply_edits_to_text(text, &edits).as_deref(),
+            Some("apple\nbanana\ncherry\n")
+        );
+
+        let edits = vec![
+            (0, 6, "berry".to_string()),
+            (7, 7, "pie ".to_string()),
+            (13, 19, "date".to_string()),
+        ];
+        assert_eq!(
+            apply_edits_to_text(text, &edits).as_deref(),
+            Some("berry\npie apple\ndate\n")
+        );
+    }
+
+    #[test]
+    fn test_apply_edits_to_text_rejects_invalid_batches() {
+        let text = "banana\napple\n";
+        // Overlap: second edit starts before the first ends.
+        let overlapping = vec![(0, 6, "x".to_string()), (3, 5, "y".to_string())];
+        assert_eq!(apply_edits_to_text(text, &overlapping), None);
+        // Unsorted: ranges are otherwise disjoint but out of order.
+        let unsorted = vec![(7, 12, "x".to_string()), (0, 6, "y".to_string())];
+        assert_eq!(apply_edits_to_text(text, &unsorted), None);
+        // Out of range.
+        let out_of_range = vec![(0, 999, "x".to_string())];
+        assert_eq!(apply_edits_to_text(text, &out_of_range), None);
+        // Reversed range.
+        let reversed = vec![(5, 2, "x".to_string())];
+        assert_eq!(apply_edits_to_text(text, &reversed), None);
+        // Splits a surrogate pair: '😀' is UTF-16 units 1..3 in "a😀b";
+        // unit offset 2 lands between the surrogates.
+        let split_surrogate = vec![(2, 3, "x".to_string())];
+        assert_eq!(apply_edits_to_text("a😀b", &split_surrogate), None);
+    }
+
+    #[test]
+    fn test_utf16_offset_to_byte_offset() {
+        // ASCII: UTF-16 units and bytes coincide.
+        assert_eq!(utf16_offset_to_byte_offset("abc", 0), Some(0));
+        assert_eq!(utf16_offset_to_byte_offset("abc", 3), Some(3));
+        assert_eq!(utf16_offset_to_byte_offset("abc", 4), None);
+        // 'é' is one UTF-16 unit but two bytes.
+        assert_eq!(utf16_offset_to_byte_offset("éclair", 0), Some(0));
+        assert_eq!(utf16_offset_to_byte_offset("éclair", 1), Some(2));
+        assert_eq!(utf16_offset_to_byte_offset("éclair", 6), Some(7));
+        // '😀' is two UTF-16 units and four bytes; unit 2 in "a😀b" splits it.
+        assert_eq!(utf16_offset_to_byte_offset("a😀b", 1), Some(1));
+        assert_eq!(utf16_offset_to_byte_offset("a😀b", 2), None);
+        assert_eq!(utf16_offset_to_byte_offset("a😀b", 3), Some(5));
+        assert_eq!(utf16_offset_to_byte_offset("a😀b", 4), Some(6));
+        assert_eq!(utf16_offset_to_byte_offset("a😀b", 5), None);
+        assert_eq!(utf16_offset_to_byte_offset("", 0), Some(0));
+        assert_eq!(utf16_offset_to_byte_offset("", 1), None);
+    }
+
+    #[test]
+    fn test_apply_edits_to_text_utf16_ranges() {
+        // Replace 'é' (UTF-16 0..1, bytes 0..2) in "éclair".
+        let edits = vec![(0, 1, "e".to_string())];
+        assert_eq!(
+            apply_edits_to_text("éclair\n", &edits).as_deref(),
+            Some("eclair\n")
+        );
+        // Replace '😀' (UTF-16 0..2, bytes 0..4).
+        let edits = vec![(0, 2, "smile".to_string())];
+        assert_eq!(
+            apply_edits_to_text("😀smile\n", &edits).as_deref(),
+            Some("smilesmile\n")
+        );
+        // Insert before '😀' at UTF-16 offset 1 in "é😀x" (bytes: é 0..2, 😀 2..6).
+        let edits = vec![(1, 1, "-".to_string())];
+        assert_eq!(
+            apply_edits_to_text("é😀x", &edits).as_deref(),
+            Some("é-😀x")
+        );
+        // Out-of-range UTF-16 offset rejects the whole batch.
+        let edits = vec![(0, 1, "e".to_string()), (0, 99, "z".to_string())];
+        assert_eq!(apply_edits_to_text("éclair", &edits), None);
+    }
+
+    #[test]
+    fn test_vscode_language_id() {
+        assert_eq!(vscode_language_id("Plain Text"), "plaintext");
+        assert_eq!(vscode_language_id("Shell Script"), "shellscript");
+        assert_eq!(vscode_language_id("TypeScript"), "typescript");
+        assert_eq!(vscode_language_id("TSX"), "typescriptreact");
+        assert_eq!(vscode_language_id("JavaScript"), "javascript");
+        assert_eq!(vscode_language_id("JSX"), "javascriptreact");
+        assert_eq!(vscode_language_id("Rust"), "rust");
+        assert_eq!(vscode_language_id("C++"), "cpp");
+        assert_eq!(vscode_language_id("Dockerfile"), "dockerfile");
+        assert_eq!(vscode_language_id("Something Else"), "plaintext");
+    }
+
+    #[test]
+    fn test_parse_host_output_collects_edits_frames() {
+        let stdout = concat!(
+            "@@KIZRA@@{\"type\":\"edits\",\"fileName\":\"/tmp/ws/a.txt\",\"edits\":[{\"start\":0,\"end\":6,\"text\":\"berry\"}]}\n",
+            "@@KIZRA@@{\"type\":\"edits\",\"fileName\":\"/tmp/ws/a.txt\",\"edits\":[{\"start\":7,\"end\":7,\"text\":\"pie \"}]}\n",
+            "@@KIZRA@@{\"type\":\"done\"}\n",
+        );
+        let outcome = parse_host_output(true, stdout, "").expect("valid output");
+        assert_eq!(outcome.frames.len(), 2);
+        assert_eq!(
+            outcome.frames[0].file_name.as_deref(),
+            Some("/tmp/ws/a.txt")
+        );
+        assert_eq!(
+            (
+                outcome.frames[0].edits[0].start,
+                outcome.frames[0].edits[0].end
+            ),
+            (0, 6)
+        );
+        assert_eq!(outcome.frames[0].edits[0].text, "berry");
+        assert_eq!(outcome.frames[1].edits[0].text, "pie ");
     }
 
     #[test]

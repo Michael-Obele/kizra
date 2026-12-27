@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const FORK_CONFIG_FILE: &str = "kizra-fork.json";
 const MAX_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
 const FORK_CONFIG_BACKUP_FILE: &str = "kizra-fork.json.corrupt";
-const KNOWN_TOGGLE_KEYS: [&str; 15] = [
+pub(crate) const KNOWN_TOGGLE_KEYS: [&str; 16] = [
     "permissions_presets_enabled",
     "markdown_preview_parity_enabled",
     "markdown_custom_css_enabled",
@@ -24,6 +24,7 @@ const KNOWN_TOGGLE_KEYS: [&str; 15] = [
     "chat_custom_agents_enabled",
     "chat_participants_enabled",
     "chat_checkpoints_enabled",
+    "fonts_enabled",
 ];
 
 /// String mode keys (some mirrored by legacy boolean toggles).
@@ -666,7 +667,8 @@ mod tests {
         assert!(KNOWN_TOGGLE_KEYS.contains(&"chat_participants_enabled"));
         assert!(KNOWN_TOGGLE_KEYS.contains(&"chat_checkpoints_enabled"));
         assert!(KNOWN_TOGGLE_KEYS.contains(&"markdown_custom_css_enabled"));
-        assert_eq!(KNOWN_TOGGLE_KEYS.len(), 15);
+        assert!(KNOWN_TOGGLE_KEYS.contains(&"fonts_enabled"));
+        assert_eq!(KNOWN_TOGGLE_KEYS.len(), 16);
         let contents = r#"{"permissions_presets_enabled": "false"}"#;
         for key in KNOWN_TOGGLE_KEYS {
             assert!(!parse_bool(contents, key), "{key} should fail closed");

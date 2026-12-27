@@ -12,6 +12,7 @@ pub mod config;
 pub mod copilotignore;
 pub mod custom_agents;
 pub mod extensions;
+pub mod fonts;
 pub mod markdown_preview;
 pub mod markdown_preview_css;
 pub mod new_thread_button;
@@ -51,4 +52,5 @@ pub fn init(cx: &mut App) {
     skills_dirs::init(cx);
     vscode_import::init(cx);
     custom_agents::init(cx);
+    fonts::init(cx);
 }

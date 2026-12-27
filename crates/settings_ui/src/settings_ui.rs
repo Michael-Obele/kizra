@@ -22,6 +22,7 @@ use platform_title_bar::PlatformTitleBar;
 use project::{DisableAiSettings, Project, ProjectPath, Worktree, WorktreeId};
 use release_channel::ReleaseChannel;
 use schemars::JsonSchema;
+use notifications::status_toast::StatusToast;
 use serde::Deserialize;
 use settings::{
     IntoGpui, Settings, SettingsContent, SettingsStore, initial_project_settings_content,
@@ -5261,11 +5262,186 @@ fn kizra_settings_page(cx: &App) -> SettingsPage {
             focus_handle: Some(cx.focus_handle()),
         }));
     }
+    items.push(SettingsPageItem::SectionHeader("Fonts"));
+    if kizra_fork::fonts::enabled(cx) {
+        items.push(import_font_action_link());
+        for font in kizra_fork::fonts::imported_fonts(cx) {
+            let label = font
+                .family_name
+                .clone()
+                .unwrap_or_else(|| font.file_name.clone());
+            let font_path = font.path.clone();
+            items.push(SettingsPageItem::ActionLink(ActionLink {
+                title: format!("{label} (imported)").into(),
+                description: Some(font.file_name.clone().into()),
+                button_text: "Remove".into(),
+                files: USER,
+                on_click: Arc::new(move |this, _window, cx| {
+                    match kizra_fork::fonts::remove_imported_font(&font_path, cx) {
+                        Ok(()) => {
+                            theme::FontFamilyCache::global(cx).invalidate_and_reload(cx);
+                            this.kizra_extensions_rebuild_pending = true;
+                        }
+                        Err(error) => {
+                            log::warn!(
+                                "kizra-fork: failed to remove imported font {}: {error}",
+                                font_path.display()
+                            );
+                            show_kizra_font_error_toast(
+                                format!("Failed to remove imported font: {error}"),
+                                this.original_window,
+                                cx,
+                            );
+                        }
+                    }
+                }),
+            }));
+        }
+    } else {
+        items.push(SettingsPageItem::ActionLink(ActionLink {
+            title: "Imported fonts are off".into(),
+            description: Some(
+                "Turn on Imported Fonts above to import .ttf, .otf and .ttc files. Imported families appear in every font picker (UI, buffer, agent panel, Mermaid, terminal, markdown preview)."
+                    .into(),
+            ),
+            button_text: "Enable".into(),
+            files: USER,
+            on_click: Arc::new(|this, _window, cx| {
+                if kizra_fork::fonts::set_enabled(true, cx) {
+                    this.kizra_extensions_rebuild_pending = true;
+                }
+            }),
+        }));
+    }
     SettingsPage {
         title: "Kizra",
         items: items.into_boxed_slice(),
     }
 }
+
+fn import_font_action_link() -> SettingsPageItem {
+    SettingsPageItem::ActionLink(ActionLink {
+        title: "Import font…".into(),
+        description: Some(
+            "Copy a .ttf, .otf or .ttc file into the Kizra fonts folder and register it in every font picker."
+                .into(),
+        ),
+        button_text: "Import".into(),
+        files: USER,
+        on_click: Arc::new(|this, window, cx| {
+            let original_window = this.original_window;
+            let paths_receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some("Import Font".into()),
+            });
+            window
+                .spawn(cx, async move |async_cx| -> anyhow::Result<()> {
+                    let path = match paths_receiver.await {
+                        Ok(Ok(Some(mut paths))) if !paths.is_empty() => paths.remove(0),
+                        _ => return Ok(()),
+                    };
+                    // The import future never awaits internally (bounded
+                    // file IO plus a text-system registration), so drive it
+                    // to completion inside the update that owns `&mut App`.
+                    let imported = async_cx.update(|_, cx| {
+                        futures::executor::block_on(kizra_fork::fonts::import_font_file(&path, cx))
+                    });
+                    match imported {
+                        Ok(Ok(font)) => {
+                            log::info!(
+                                "kizra-fork: imported font {} ({})",
+                                font.family_name.as_deref().unwrap_or("unknown family"),
+                                font.path.display()
+                            );
+                            async_cx
+                                .update(|_, cx| {
+                                    theme::FontFamilyCache::global(cx)
+                                        .invalidate_and_reload(cx);
+                                    rebuild_kizra_fonts_page(cx);
+                                })
+                                .log_err();
+                        }
+                        Ok(Err(error)) => {
+                            log::warn!("kizra-fork: failed to import font: {error:#}");
+                            async_cx
+                                .update(|_, cx| {
+                                    show_kizra_font_error_toast(
+                                        format!("Failed to import font: {error:#}"),
+                                        original_window,
+                                        cx,
+                                    );
+                                })
+                                .log_err();
+                        }
+                        Err(error) => {
+                            log::warn!("kizra-fork: failed to import font: {error}");
+                            async_cx
+                                .update(|_, cx| {
+                                    show_kizra_font_error_toast(
+                                        format!("Failed to import font: {error}"),
+                                        original_window,
+                                        cx,
+                                    );
+                                })
+                                .log_err();
+                        }
+                    }
+                    Ok(())
+                })
+                .detach_and_log_err(cx);
+        }),
+    })
+}
+
+/// Surfaces a font import/remove failure as a status toast on the
+/// original workspace window; without one (settings opened standalone)
+/// the failure stays log-only.
+fn show_kizra_font_error_toast(
+    message: String,
+    original_window: Option<WindowHandle<MultiWorkspace>>,
+    cx: &mut App,
+) {
+    let Some(original_window) = original_window else {
+        return;
+    };
+    let Ok(multi_workspace) = original_window.read(cx) else {
+        return;
+    };
+    let workspace = multi_workspace.workspace().clone();
+    let status_toast = StatusToast::new(message, cx, |this, _cx| {
+        this.icon(
+            Icon::new(IconName::Close)
+                .size(IconSize::Small)
+                .color(Color::Error),
+        )
+        .dismiss_button(true)
+    });
+    workspace
+        .update(cx, |workspace, cx| {
+            workspace.toggle_status_toast(status_toast, cx);
+        })
+        .ok();
+}
+
+/// Rebuilds the Kizra page after an async font import completes, so the
+/// imported-fonts list reflects the new file.
+fn rebuild_kizra_fonts_page(cx: &mut App) {
+    let Some(existing_window) = cx
+        .windows()
+        .into_iter()
+        .find_map(|window| window.downcast::<SettingsWindow>())
+    else {
+        return;
+    };
+    existing_window
+        .update(cx, |settings_window, window, cx| {
+            settings_window.rebuild_pages(window, cx);
+        })
+        .ok();
+}
+
 
 const EXTENSION_ENABLED_OPTIONS: &[kizra_fork::settings_page::SettingsOption] = &[
     kizra_fork::settings_page::SettingsOption {

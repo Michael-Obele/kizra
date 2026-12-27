@@ -3,7 +3,7 @@
 use gpui::App;
 
 use crate::{
-    chat_participants, chat_sticky, checkpoints, copilotignore, custom_agents, extensions,
+    chat_participants, chat_sticky, checkpoints, copilotignore, custom_agents, extensions, fonts,
     markdown_preview, markdown_preview_css, new_thread_button, permissions, prompt_files,
     skills_dirs, slash_prompts, vscode, vscode_import,
 };
@@ -206,6 +206,7 @@ binary_option_fns!(
     chat_participants
 );
 binary_option_fns!(checkpoints_current, checkpoints_set_option, checkpoints);
+binary_option_fns!(fonts_current, fonts_set_option, fonts);
 
 fn permissions_current(cx: &App) -> &'static str {
     permissions::option_id_for_preset(
@@ -279,7 +280,7 @@ fn markdown_source_button_side_set_enabled(enabled: bool, cx: &mut App) -> bool 
     markdown_preview::set_source_button_side(if enabled { "right" } else { "left" }, cx)
 }
 
-const FEATURES: [Feature; 16] = [
+const FEATURES: [Feature; 17] = [
     Feature {
         id: "permissions_presets_enabled",
         title: "Permission Presets",
@@ -440,6 +441,16 @@ const FEATURES: [Feature; 16] = [
         current: checkpoints_current,
         set_option: checkpoints_set_option,
     },
+    Feature {
+        id: "fonts_enabled",
+        title: "Imported Fonts",
+        description: "Import .ttf, .otf and .ttc files on this page; they appear in every font picker. A removed font stays loaded until restart. Imported fonts stay loaded until restart when turned off.",
+        is_enabled: fonts::enabled,
+        set_enabled: fonts::set_enabled,
+        options: OFF_ON_OPTIONS,
+        current: fonts_current,
+        set_option: fonts_set_option,
+    },
 ];
 
 /// One installed VS Code extension as shown on the Extensions settings page.
@@ -549,6 +560,7 @@ mod tests {
                 "chat_slash_prompts_enabled",
                 "chat_sticky_scroll_enabled",
                 "chat_vscode_import_enabled",
+                "fonts_enabled",
                 "markdown_custom_css_enabled",
                 "markdown_in_tab_preview_enabled",
                 "markdown_preview_parity_enabled",
@@ -614,7 +626,8 @@ mod tests {
         assert!(feature("chat_custom_agents_enabled").is_some());
         assert!(feature("chat_participants_enabled").is_some());
         assert!(feature("chat_checkpoints_enabled").is_some());
-        assert_eq!(FEATURES.len(), 16);
+        assert!(feature("fonts_enabled").is_some());
+        assert_eq!(FEATURES.len(), 17);
         assert!(feature("Permission Presets").is_none());
         assert!(feature("").is_none());
     }
@@ -700,6 +713,7 @@ mod tests {
             "chat_custom_agents_enabled",
             "chat_participants_enabled",
             "chat_checkpoints_enabled",
+            "fonts_enabled",
         ] {
             let feature = feature(id).expect("binary feature");
             assert_eq!(

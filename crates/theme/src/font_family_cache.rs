@@ -53,6 +53,24 @@ impl FontFamilyCache {
         lock.font_families.clone()
     }
 
+    /// Drops the cached list so the next `list_font_families` re-reads the
+    /// text system. Needed after fonts are registered at runtime (Kizra
+    /// imported fonts), which `add_fonts` otherwise leaves invisible here.
+    pub fn invalidate(&self) {
+        let mut lock = self.state.write();
+        lock.loaded_at = None;
+        lock.font_families.clear();
+    }
+
+    /// Drops the cached list and immediately re-reads the text system.
+    /// Font pickers use `try_list_font_families`, so a plain `invalidate`
+    /// leaves them on the single-entry fallback until something else calls
+    /// `list_font_families`; this repopulates `loaded_at` instead.
+    pub fn invalidate_and_reload(&self, cx: &App) {
+        self.invalidate();
+        self.list_font_families(cx);
+    }
+
     /// Returns the list of font families if they have been loaded
     pub fn try_list_font_families(&self) -> Option<Vec<SharedString>> {
         self.state
