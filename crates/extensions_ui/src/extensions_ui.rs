@@ -1343,11 +1343,9 @@ impl ExtensionsPage {
         };
         let status_toast =
             StatusToast::new(text, cx, |this, _cx| this.icon(icon).dismiss_button(true));
-        workspace
-            .update(cx, |workspace, cx| {
-                workspace.toggle_status_toast(status_toast, cx);
-            })
-            .log_err();
+        workspace.update(cx, |workspace, cx| {
+            workspace.toggle_status_toast(status_toast, cx);
+        });
     }
 
     // No action targets the VS Code tab of the Extensions settings page, so
