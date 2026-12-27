@@ -148,8 +148,8 @@ impl Render for Toolbar {
                                 h_flex()
                                     .h_8()
                                     .flex_row_reverse()
-                                    .when(has_left_items, |this| this.flex_none())
-                                    .justify_end()
+                                    .when(has_left_items, |this| this.flex_none().justify_end())
+                                    .when(!has_left_items, |this| this.flex_1().justify_end())
                                     .children(self.right_items().map(|item| item.to_any())),
                             )
                         }),

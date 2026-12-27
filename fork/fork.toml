@@ -51,6 +51,7 @@ upstream = "zed-industries/zed"
 "crates/settings_ui/Cargo.toml" = { owner = "deps", max_lines = 1, reason = "Workspace wiring for the Kizra settings page." }
 "crates/title_bar/src/collab.rs" = { owner = "ui", max_lines = 1, reason = "Product-name strings renamed to Kizra." }
 "crates/icons/src/icons.rs" = { owner = "ui", max_lines = 1, reason = "Shield icon variant for the permissions button." }
+"crates/workspace/src/toolbar.rs" = { owner = "ui", max_lines = 2, reason = "Right-align primary-right toolbar items when the pane has no left items (flex_1 + justify_end in row-reverse; taffy Start is writing-mode-relative and packs left) so single-sided panes (e.g. markdown preview) pack right instead of left." }
 "crates/agent_ui/src/system_notifications.rs" = { owner = "ui", max_lines = 1, reason = "Product-facing Kizra strings." }
 "crates/agent_skills/agent_skills.rs" = { owner = "skills", max_lines = 217, reason = "Raise skill catalog budget from 50KB to 200KB so installed skills stop being dropped; parse VS Code .github/prompts/*.prompt.md files into slash-command skills behind the fork toggle." }
 "crates/agent/Cargo.toml" = { owner = "deps", max_lines = 1, reason = "Workspace wiring for the agent crate's kizra_fork dependency behind builtin slash prompts." }
