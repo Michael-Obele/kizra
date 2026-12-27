@@ -111,10 +111,22 @@ heading anchors, preview zoom, front-matter table. Preview style parity shipped 
 Order: tranche 1 in-tab (now) → sync/settings surface + preview lock → math/footnotes/
 outline/reference-nav/diagnostics → custom CSS + trust gating.
 
+## Shipped status (2026-12-27)
+
+- Persistent VS Code extension host (M3 tranche 1) shipped: per-workspace bridge
+  (`crates/fork/src/bridge.rs`) behind the palette entry point, one-shot fallback
+  only on pre-dispatch failure, enable/disable propagation to running hosts.
+  Commits `95f000a73d`..`34636513b1`; CI `mcp-nightly` run `52097725936` green.
+- Local compile gate: `script/check-local` (scoped `cargo check`, `-j2`, disk
+  guard, pinned-toolchain probe, sccache best-effort). Verified end-to-end on
+  pinned 1.100.0 after toolchain repair; release bundle still builds only in CI.
+
 ## Rules for every item above
 
 - Fork behaviour lives in `crates/fork`; upstream files get one named seam in `fork/fork.toml`.
 - Every new feature ships a persisted default-on toggle in `kizra-fork.json`, a row on the
   root Kizra settings page (`crates/fork/src/settings_page.rs`), and `enabled`/`set_enabled`.
 - Off switch reachable in at most two interactions from the feature's surface or the palette.
-- No local cargo build; validate with `script/fork-check`, rustfmt parse, CI `fork-tests`.
+- Validate before pushing with `script/check-local` (scoped check of fork-touched
+  crates) plus `script/fork-check` and rustfmt parse; CI `mcp-nightly` remains the
+  release/link verifier. No local release bundle builds.

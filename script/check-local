@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+
+# Local pre-push compile gate: scoped `cargo check` of the crates the fork
+# touches, so type/borrow/import errors surface in minutes instead of a
+# failed CI bundle run. RAM-capped (-j2 default) and disk-guarded; the
+# release bundle still builds only in CI.
+#
+# Usage: script/check-local [crate ...]
+# With no arguments it checks the default fork-touched crates below.
+
+set -euo pipefail
+
+jobs="${CARGO_BUILD_JOBS:-2}"
+min_free_gib="${CHECK_LOCAL_MIN_FREE_GB:-25}"
+
+free_kib="$(df -Pk . | awk 'NR==2 {print $4}')"
+if (( free_kib < min_free_gib * 1024 * 1024 )); then
+    echo "check-local: aborting, only $((free_kib / 1024 / 1024)) GiB free (need ${min_free_gib} GiB)" >&2
+    echo "check-local: free space or lower CHECK_LOCAL_MIN_FREE_GB to override" >&2
+    exit 1
+fi
+
+# The pinned toolchain's cargo component is broken on the dev machine
+# ("not applicable"); fall back to stable when the pinned cargo cannot run.
+channel="$(grep -m1 '^channel' rust-toolchain.toml | cut -d'"' -f2)"
+if rustup run "${channel}" cargo --version >/dev/null 2>&1; then
+    toolchain="${channel}"
+else
+    # Best-effort only: stable rejects newer pinned-nightly APIs used by
+    # upstream gpui_macros (trim_prefix_suffix), so the gate may fail there
+    # before reaching fork code. Repair the pinned toolchain for a real gate.
+    toolchain="stable"
+fi
+
+# sccache to the shared R2 bucket is best-effort: probe by starting the
+# server; on failure (e.g. transient DNS) fall back to a plain check.
+if [[ -z "${RUSTC_WRAPPER:-}" && -f .env ]] && grep -q '^R2_ACCOUNT_ID=' .env; then
+    set -a
+    # shellcheck disable=SC1091
+    source .env
+    set +a
+    export SCCACHE_BUCKET="${SCCACHE_BUCKET:-kizra-sccache}"
+    export SCCACHE_KEY_PREFIX="${SCCACHE_KEY_PREFIX:-sccache/x86_64/}"
+    export SCCACHE_REGION="auto"
+    export SCCACHE_BASEDIRS="$PWD"
+    export AWS_ACCESS_KEY_ID="${R2_ACCESS_KEY_ID:-}"
+    export AWS_SECRET_ACCESS_KEY="${R2_SECRET_ACCESS_KEY:-}"
+    export SCCACHE_ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+    if [[ -x target/sccache/sccache ]] && timeout 30 target/sccache/sccache --show-stats >/dev/null 2>&1; then
+        export RUSTC_WRAPPER="$PWD/target/sccache/sccache"
+        echo "check-local: sccache (R2) on"
+    else
+        echo "check-local: sccache unavailable, running plain check" >&2
+    fi
+fi
+
+if (( $# > 0 )); then
+    packages=("$@")
+else
+    packages=(kizra_fork settings_ui extensions_ui title_bar project_panel markdown_preview)
+fi
+
+package_args=()
+for package in "${packages[@]}"; do
+    package_args+=(-p "$package")
+done
+
+echo "check-local: toolchain=${toolchain} jobs=${jobs} free=$((free_kib / 1024 / 1024))GiB packages=${packages[*]}"
+RUSTUP_TOOLCHAIN="${toolchain}" CARGO_BUILD_JOBS="${jobs}" \
+    cargo check --locked "${package_args[@]}"
