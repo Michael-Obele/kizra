@@ -44,11 +44,12 @@ const NUMBER_KEYS: [&str; 1] = ["app_zoom_level"];
 /// at the next init and silently resurrect the feature. Keys without a bool
 /// mirror (`markdown_source_button_side`) instead fail closed to their
 /// getter's default (`"right"`) when dropped.
-const STRING_MODE_KEYS: [&str; 4] = [
+const STRING_MODE_KEYS: [&str; 5] = [
     "markdown_in_tab_mode",
     "vscode_extension_source",
     "markdown_source_button_side",
     "zoom_scope",
+    "new_thread_default_agent",
 ];
 
 /// String-list keys (JSON arrays of strings) in the fork config.
@@ -260,6 +261,7 @@ fn write_merged_config(
     if written && repaired {
         if let Some(cx) = cx.as_deref_mut() {
             crate::zoom::sync_after_config_repair(cx);
+            crate::new_thread_button::sync_after_config_repair(cx);
         }
     }
     written
@@ -900,7 +902,7 @@ mod tests {
 
     #[test]
     fn test_repair_drops_string_mode_keys_except_the_written_one() {
-        let corrupt = r#"{"permissions_presets_enabled": "no", "markdown_in_tab_mode": "side", "vscode_extension_source": "openvsx", "markdown_source_button_side": "left", "zoom_scope": "global"}"#;
+        let corrupt = r#"{"permissions_presets_enabled": "no", "markdown_in_tab_mode": "side", "vscode_extension_source": "openvsx", "markdown_source_button_side": "left", "zoom_scope": "global", "new_thread_default_agent": "terminal"}"#;
         // Bool repair: all string modes fail closed.
         let (contents, repaired) =
             merge_bool_or_repair(corrupt, "chat_sticky_scroll_enabled", true)
@@ -910,6 +912,7 @@ mod tests {
         assert_eq!(parse_string(&contents, "vscode_extension_source"), None);
         assert_eq!(parse_string(&contents, "markdown_source_button_side"), None);
         assert_eq!(parse_string(&contents, "zoom_scope"), None);
+        assert_eq!(parse_string(&contents, "new_thread_default_agent"), None);
         // Paired repair writing one string key keeps only that key.
         let (contents, repaired) = merge_string_and_bool_or_repair(
             corrupt,

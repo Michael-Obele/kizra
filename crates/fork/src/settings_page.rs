@@ -757,7 +757,7 @@ const FEATURES: [Feature; 26] = [
     Feature {
         id: "new_thread_split_button_enabled",
         title: "New Thread Split Button",
-        description: "Plus starts a new Kizra Agent thread; chevron opens the agent menu.",
+        description: "The + button starts a new thread — Kizra Agent by default, or your chosen default from the dropdown / New Thread Button row; chevron opens the agent menu.",
         is_enabled: new_thread_button::enabled,
         set_enabled: new_thread_button::set_enabled,
         options: OFF_ON_OPTIONS,
@@ -1015,6 +1015,136 @@ pub fn set_extension_enabled(id: &str, enabled_value: bool, cx: &mut App) -> boo
 /// Uninstalls a Kizra-managed extension (refuses external ones).
 pub fn uninstall_extension(id: &str, cx: &mut App) -> Result<(), String> {
     extensions::uninstall(id, cx).map(|_| ())
+}
+
+pub const NEW_THREAD_DEFAULT_AGENT_ROW_ID: &str = "new_thread_default_agent";
+
+/// One selectable option in a settings row whose options are runtime data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DynamicSettingsOption {
+    pub id: String,
+    pub label: String,
+    pub disabled: bool,
+}
+
+/// A settings row whose options are runtime data, so it cannot live in the
+/// static `FEATURES` registry; the settings UI appends it like the
+/// extension rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DynamicSettingsRow {
+    pub id: String,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub options: Vec<DynamicSettingsOption>,
+    pub selected: String,
+}
+
+pub fn new_thread_default_agent_row(cx: &App) -> DynamicSettingsRow {
+    let external_agents = available_external_agents(cx);
+    let available_external_ids: Vec<String> = external_agents
+        .iter()
+        .map(|(agent_id, _display_name)| agent_id.as_ref().to_string())
+        .collect();
+    let selected_kind = new_thread_button::resolve(
+        &new_thread_button::default_kind(cx),
+        &available_external_ids,
+    );
+    DynamicSettingsRow {
+        id: NEW_THREAD_DEFAULT_AGENT_ROW_ID.to_string(),
+        title: "New Thread Button",
+        description: "What the + button in the agent panel creates. Choosing an agent in the + dropdown updates this too.",
+        options: new_thread_default_agent_options(&external_agents),
+        selected: new_thread_button::kind_option_id(&selected_kind),
+    }
+}
+
+pub fn set_new_thread_default_agent_option(option_id: &str, cx: &mut App) -> bool {
+    let Some(kind) = new_thread_button::kind_from_option_id(option_id) else {
+        log::warn!("kizra-fork: unknown new-thread default agent option: {option_id}");
+        return false;
+    };
+    new_thread_button::set_default_kind(&kind, cx)
+}
+
+fn new_thread_default_agent_options(
+    external_agents: &[(project::agent_server_store::AgentId, String)],
+) -> Vec<DynamicSettingsOption> {
+    let mut options = vec![
+        DynamicSettingsOption {
+            id: new_thread_button::kind_option_id(&new_thread_button::NewThreadKind::KizraAgent),
+            label: "Kizra Agent".to_string(),
+            disabled: false,
+        },
+        DynamicSettingsOption {
+            id: new_thread_button::kind_option_id(&new_thread_button::NewThreadKind::Terminal),
+            label: "Terminal".to_string(),
+            disabled: false,
+        },
+    ];
+    options.extend(
+        external_agents
+            .iter()
+            .map(|(agent_id, display_name)| DynamicSettingsOption {
+                id: new_thread_button::kind_option_id(
+                    &new_thread_button::NewThreadKind::External(agent_id.clone()),
+                ),
+                label: display_name.clone(),
+                disabled: false,
+            }),
+    );
+    options
+}
+
+fn all_agent_server_stores(
+    cx: &App,
+) -> Vec<gpui::Entity<project::agent_server_store::AgentServerStore>> {
+    let mut stores = Vec::new();
+    for window_handle in cx.windows() {
+        let Some(multi_workspace) = window_handle.downcast::<workspace::MultiWorkspace>() else {
+            continue;
+        };
+        let Ok(multi_workspace) = multi_workspace.read(cx) else {
+            continue;
+        };
+        let workspace = multi_workspace.workspace().clone();
+        stores.push(
+            workspace
+                .read(cx)
+                .project()
+                .read(cx)
+                .agent_server_store()
+                .clone(),
+        );
+    }
+    stores
+}
+
+fn available_external_agents(cx: &App) -> Vec<(project::agent_server_store::AgentId, String)> {
+    let registry_store = project::AgentRegistryStore::try_global(cx);
+    let registry_store_ref = registry_store.as_ref().map(|store| store.read(cx));
+    let mut seen_agent_ids: Vec<project::agent_server_store::AgentId> = Vec::new();
+    let mut agents: Vec<(project::agent_server_store::AgentId, String)> = Vec::new();
+    for agent_server_store in all_agent_server_stores(cx) {
+        let store = agent_server_store.read(cx);
+        for agent_id in store.external_agents() {
+            if seen_agent_ids.contains(agent_id) {
+                continue;
+            }
+            seen_agent_ids.push(agent_id.clone());
+            let display_name = store
+                .agent_display_name(agent_id)
+                .or_else(|| {
+                    registry_store_ref
+                        .as_ref()
+                        .and_then(|registry| registry.agent(agent_id))
+                        .map(|agent| agent.name().clone())
+                })
+                .unwrap_or_else(|| agent_id.0.clone());
+            agents.push((agent_id.clone(), display_name.to_string()));
+        }
+    }
+    agents.sort_by(|left, right| left.1.to_lowercase().cmp(&right.1.to_lowercase()));
+    agents
 }
 
 pub fn rows(cx: &App) -> Vec<SettingsRow> {
@@ -1369,6 +1499,27 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    #[test]
+    fn test_new_thread_default_agent_row_is_dynamic_and_registered() {
+        assert_eq!(NEW_THREAD_DEFAULT_AGENT_ROW_ID, "new_thread_default_agent");
+        assert!(feature(NEW_THREAD_DEFAULT_AGENT_ROW_ID).is_none());
+        let options = new_thread_default_agent_options(&[(
+            project::agent_server_store::AgentId::new("acme-agent"),
+            "Acme".to_string(),
+        )]);
+        assert_eq!(
+            options
+                .iter()
+                .map(|option| (option.id.as_str(), option.label.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("kizra", "Kizra Agent"),
+                ("terminal", "Terminal"),
+                ("external:acme-agent", "Acme"),
+            ]
+        );
     }
 
     #[test]

@@ -6025,10 +6025,28 @@ impl AgentPanel {
             let agent_server_store = agent_server_store;
 
             Rc::new(move |window, cx| {
+                let available_external_ids: Vec<String> = agent_server_store
+                    .read(cx)
+                    .external_agents()
+                    .map(|agent_id| agent_id.as_ref().to_string())
+                    .collect();
+                let resolved_default_kind = kizra_fork::new_thread_button::resolve(
+                    &kizra_fork::new_thread_button::default_kind(cx),
+                    &available_external_ids,
+                );
+                let kizra_agent_is_default = resolved_default_kind
+                    == kizra_fork::new_thread_button::NewThreadKind::KizraAgent;
+                let terminal_is_default = resolved_default_kind
+                    == kizra_fork::new_thread_button::NewThreadKind::Terminal;
+                let resolved_default_kind_for_menu = resolved_default_kind.clone();
                 Some(ContextMenu::build(window, cx, |menu, _window, cx| {
                     menu.context(focus_handle.clone())
                         .item(
-                            ContextMenuEntry::new("Kizra Agent")
+                            ContextMenuEntry::new(if kizra_agent_is_default {
+                                "Kizra Agent (default)"
+                            } else {
+                                "Kizra Agent"
+                            })
                                 .when(
                                     !showing_terminal && is_agent_selected(Agent::NativeAgent),
                                     |this| this.action(Box::new(NewThread)),
@@ -6051,6 +6069,10 @@ impl AgentPanel {
                                                             window,
                                                             cx,
                                                         );
+                                                        kizra_fork::new_thread_button::set_default_kind(
+                                                            &kizra_fork::new_thread_button::NewThreadKind::KizraAgent,
+                                                            cx,
+                                                        );
                                                     });
                                                 }
                                             });
@@ -6060,7 +6082,11 @@ impl AgentPanel {
                         )
                         .when(supports_terminal, |menu| {
                             menu.item(
-                                ContextMenuEntry::new("Terminal")
+                                ContextMenuEntry::new(if terminal_is_default {
+                                    "Terminal (default)"
+                                } else {
+                                    "Terminal"
+                                })
                                     .when(showing_terminal, |this| this.action(Box::new(NewThread)))
                                     .when(!showing_terminal, |this| {
                                         this.action(Box::new(NewTerminalThread))
@@ -6080,6 +6106,10 @@ impl AgentPanel {
                                                                 Some(workspace),
                                                                 AgentThreadSource::AgentPanel,
                                                                 window,
+                                                                cx,
+                                                            );
+                                                            kizra_fork::new_thread_button::set_default_kind(
+                                                                &kizra_fork::new_thread_button::NewThreadKind::Terminal,
                                                                 cx,
                                                             );
                                                         });
@@ -6124,7 +6154,16 @@ impl AgentPanel {
                                 menu = menu.separator().header("External Agents");
                             }
                             for item in &agent_items {
-                                let mut entry = ContextMenuEntry::new(item.display_name.clone());
+                                let is_default_kind = resolved_default_kind_for_menu
+                                    == kizra_fork::new_thread_button::NewThreadKind::External(
+                                        item.id.clone(),
+                                    );
+                                let entry_label: SharedString = if is_default_kind {
+                                    format!("{} (default)", item.display_name).into()
+                                } else {
+                                    item.display_name.clone()
+                                };
+                                let mut entry = ContextMenuEntry::new(entry_label);
 
                                 let icon_path =
                                     agent_server_store.agent_icon(&item.id).or_else(|| {
@@ -6153,6 +6192,7 @@ impl AgentPanel {
                                     .handler({
                                         let workspace = workspace.clone();
                                         let agent_id = item.id.clone();
+                                        let default_agent_id = item.id.clone();
                                         move |window, cx| {
                                             if let Some(workspace) = workspace.upgrade() {
                                                 workspace.update(cx, |workspace, cx| {
@@ -6165,6 +6205,12 @@ impl AgentPanel {
                                                                     agent: agent_id.clone(),
                                                                 },
                                                                 window,
+                                                                cx,
+                                                            );
+                                                            kizra_fork::new_thread_button::set_default_kind(
+                                                                &kizra_fork::new_thread_button::NewThreadKind::External(
+                                                                    default_agent_id.clone(),
+                                                                ),
                                                                 cx,
                                                             );
                                                         });
@@ -6293,11 +6339,130 @@ impl AgentPanel {
         });
 
         let toolbar_content = {
+            let new_thread_default_label: SharedString = {
+                let store = self
+                    .project
+                    .read(cx)
+                    .agent_server_store()
+                    .read(cx);
+                let available_external_ids: Vec<String> = store
+                    .external_agents()
+                    .map(|agent_id| agent_id.as_ref().to_string())
+                    .collect();
+                let resolved_default_kind = kizra_fork::new_thread_button::resolve(
+                    &kizra_fork::new_thread_button::default_kind(cx),
+                    &available_external_ids,
+                );
+                match resolved_default_kind {
+                    kizra_fork::new_thread_button::NewThreadKind::KizraAgent => {
+                        "Kizra Agent".into()
+                    }
+                    kizra_fork::new_thread_button::NewThreadKind::Terminal => "Terminal".into(),
+                    kizra_fork::new_thread_button::NewThreadKind::External(agent_id) => store
+                        .agent_display_name(&agent_id)
+                        .unwrap_or_else(|| Agent::Custom { id: agent_id }.label()),
+                }
+            };
             let new_thread_menu = if kizra_fork::new_thread_button::enabled(cx) {
                 kizra_fork::new_thread_button::split_new_thread_button(
+                    new_thread_default_label,
                     cx.listener(|this, _: &gpui::ClickEvent, window, cx| {
-                        this.selected_agent = Agent::NativeAgent;
-                        this.activate_new_thread(true, AgentThreadSource::AgentPanel, window, cx);
+                        let available_external_ids: Vec<String> = this
+                            .project
+                            .read(cx)
+                            .agent_server_store()
+                            .read(cx)
+                            .external_agents()
+                            .map(|agent_id| agent_id.as_ref().to_string())
+                            .collect();
+                        let configured_default_kind =
+                            kizra_fork::new_thread_button::default_kind(cx);
+                        let resolved_default_kind = kizra_fork::new_thread_button::resolve(
+                            &configured_default_kind,
+                            &available_external_ids,
+                        );
+                        if matches!(
+                            configured_default_kind,
+                            kizra_fork::new_thread_button::NewThreadKind::External(_)
+                        ) && resolved_default_kind
+                            == kizra_fork::new_thread_button::NewThreadKind::KizraAgent
+                        {
+                            log::warn!(
+                                "kizra-fork: configured default new-thread agent is unavailable; \
+                                 falling back to Kizra Agent"
+                            );
+                        }
+                        let is_via_collab = this.project.read(cx).is_via_collab();
+                        let effective_kind = match resolved_default_kind {
+                            kizra_fork::new_thread_button::NewThreadKind::Terminal
+                                if is_via_collab || !this.supports_terminal(cx) =>
+                            {
+                                log::warn!(
+                                    "kizra-fork: terminal new-thread default is unavailable; \
+                                     falling back to Kizra Agent"
+                                );
+                                kizra_fork::new_thread_button::NewThreadKind::KizraAgent
+                            }
+                            kizra_fork::new_thread_button::NewThreadKind::External(_)
+                                if is_via_collab =>
+                            {
+                                log::warn!(
+                                    "kizra-fork: external new-thread default is unavailable \
+                                     via collab; falling back to Kizra Agent"
+                                );
+                                kizra_fork::new_thread_button::NewThreadKind::KizraAgent
+                            }
+                            other_kind => other_kind,
+                        };
+                        match effective_kind {
+                            kizra_fork::new_thread_button::NewThreadKind::KizraAgent => {
+                                this.selected_agent = Agent::NativeAgent;
+                                this.activate_new_thread(
+                                    true,
+                                    AgentThreadSource::AgentPanel,
+                                    window,
+                                    cx,
+                                );
+                            }
+                            kizra_fork::new_thread_button::NewThreadKind::Terminal => {
+                                let workspace = this.workspace.upgrade();
+                                match workspace {
+                                    Some(workspace) => {
+                                        workspace.update(cx, |workspace, cx| {
+                                            if let Some(panel) =
+                                                workspace.panel::<AgentPanel>(cx)
+                                            {
+                                                panel.update(cx, |panel, cx| {
+                                                    panel.new_terminal(
+                                                        Some(workspace),
+                                                        AgentThreadSource::AgentPanel,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        });
+                                    }
+                                    None => {
+                                        this.new_terminal(
+                                            None,
+                                            AgentThreadSource::AgentPanel,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }
+                            }
+                            kizra_fork::new_thread_button::NewThreadKind::External(
+                                agent_id,
+                            ) => {
+                                this.new_external_agent_thread(
+                                    &NewExternalAgentThread { agent: agent_id },
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }
                     }),
                     move |window, cx| new_thread_menu_builder(window, cx),
                     self.new_thread_menu_handle.clone(),

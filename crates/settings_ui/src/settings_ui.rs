@@ -1625,13 +1625,13 @@ impl SettingsPageItem {
                                     let is_selected = option.id == row.selected;
                                     let row_id = row.id.clone();
                                     let on_select = row.on_select.clone();
-                                    let option_id = option.id;
+                                    let option_id = option.id.clone();
                                     Button::new(
                                         (
                                             gpui::ElementId::from(row_id.clone()),
-                                            gpui::SharedString::from(option_id),
+                                            option_id.clone(),
                                         ),
-                                        option.label,
+                                        option.label.clone(),
                                     )
                                     .style(if is_selected {
                                         ButtonStyle::Filled
@@ -1650,10 +1650,10 @@ impl SettingsPageItem {
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         let selected = match &on_select {
                                             Some(on_select) => {
-                                                on_select(option_id, this, window, cx)
+                                                on_select(&option_id, this, window, cx)
                                             }
                                             None => kizra_fork::settings_page::set_option(
-                                                &row_id, option_id, cx,
+                                                &row_id, &option_id, cx,
                                             ),
                                         };
                                         if !selected {
@@ -2012,6 +2012,28 @@ impl PartialEq for ActionLink {
     }
 }
 
+/// One selectable option in a Kizra settings row, owned so dynamic rows
+/// (extension ids, external agent ids) can carry runtime strings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct KizraOptionChoice {
+    id: SharedString,
+    label: SharedString,
+    disabled: bool,
+}
+
+fn kizra_option_choices(
+    options: &[kizra_fork::settings_page::SettingsOption],
+) -> Vec<KizraOptionChoice> {
+    options
+        .iter()
+        .map(|option| KizraOptionChoice {
+            id: option.id.into(),
+            label: option.label.into(),
+            disabled: option.disabled,
+        })
+        .collect()
+}
+
 /// A Kizra settings row rendered as segmented option buttons.
 #[derive(Clone)]
 struct KizraOptionRow {
@@ -2020,8 +2042,8 @@ struct KizraOptionRow {
     id: SharedString,
     title: SharedString,
     description: Option<SharedString>,
-    options: Vec<kizra_fork::settings_page::SettingsOption>,
-    selected: &'static str,
+    options: Vec<KizraOptionChoice>,
+    selected: SharedString,
     files: FileMask,
     /// Per-row selection handler for rows that are not registry features
     /// (Extensions page). `None` routes to
@@ -2044,16 +2066,7 @@ impl PartialEq for KizraOptionRow {
             && self.description == other.description
             && self.files == other.files
             && self.selected == other.selected
-            && self
-                .options
-                .iter()
-                .map(|option| (option.id, option.label))
-                .collect::<Vec<_>>()
-                == other
-                    .options
-                    .iter()
-                    .map(|option| (option.id, option.label))
-                    .collect::<Vec<_>>()
+            && self.options == other.options
     }
 }
 
@@ -2876,8 +2889,8 @@ impl SettingsWindow {
                             parts.push(description.as_ref());
                         }
                         for option in &row.options {
-                            parts.push(option.label);
-                            parts.push(option.id);
+                            parts.push(option.label.as_ref());
+                            parts.push(option.id.as_ref());
                         }
                         documents.push(SearchDocument {
                             id: key_index,
@@ -2899,12 +2912,12 @@ impl SettingsWindow {
                             push_candidates(
                                 &mut fuzzy_match_candidates,
                                 key_index,
-                                option.label,
+                                option.label.as_ref(),
                             );
                             push_candidates(
                                 &mut fuzzy_match_candidates,
                                 key_index,
-                                option.id,
+                                option.id.as_ref(),
                             );
                         }
                     }
@@ -5172,7 +5185,7 @@ fn refresh_extensions_page_items(
         .is_some_and(|item| match item {
             SettingsPageItem::KizraOptions(row) => {
                 row.id == "kizra_extensions_tab"
-                    && row.selected != settings_window.kizra_extensions_tab
+                    && row.selected.as_ref() != settings_window.kizra_extensions_tab
             }
             _ => false,
         });
@@ -5269,13 +5282,38 @@ fn kizra_settings_page(cx: &App) -> SettingsPage {
             id: row.id.into(),
             title: row.title.into(),
             description: Some(row.description.into()),
-            options: row.options.to_vec(),
-            selected: row.selected,
+            options: kizra_option_choices(row.options),
+            selected: row.selected.into(),
             files: USER,
             on_select: None,
             focus_handle: Some(cx.focus_handle()),
         }));
     }
+    let new_thread_default_agent_row =
+        kizra_fork::settings_page::new_thread_default_agent_row(cx);
+    items.push(SettingsPageItem::KizraOptions(KizraOptionRow {
+        id: new_thread_default_agent_row.id.clone().into(),
+        title: new_thread_default_agent_row.title.into(),
+        description: Some(new_thread_default_agent_row.description.into()),
+        options: new_thread_default_agent_row
+            .options
+            .iter()
+            .map(|option| KizraOptionChoice {
+                id: option.id.clone().into(),
+                label: option.label.clone().into(),
+                disabled: option.disabled,
+            })
+            .collect(),
+        selected: new_thread_default_agent_row.selected.clone().into(),
+        files: USER,
+        on_select: Some(Arc::new(
+            |option_id: &str, _this: &mut SettingsWindow, _window: &mut Window, cx: &mut App| {
+                kizra_fork::settings_page::set_new_thread_default_agent_option(option_id, cx)
+            },
+        )
+            as Arc<dyn Fn(&str, &mut SettingsWindow, &mut Window, &mut App) -> bool + Send + Sync>),
+        focus_handle: Some(cx.focus_handle()),
+    }));
     items.push(SettingsPageItem::SectionHeader("Fonts"));
     if kizra_fork::fonts::enabled(cx) {
         items.push(import_font_action_link());
@@ -5495,8 +5533,8 @@ fn kizra_extensions_page(cx: &App, tab: &str) -> SettingsPage {
             "Installed on this machine, or browse VS Code extensions from Open VSX. VS Code extension support is in beta: commands work, but provider-based features (completion, hover, diagnostics, webviews) are not yet wired up."
                 .into(),
         ),
-        options: EXTENSIONS_TAB_OPTIONS.to_vec(),
-        selected: tab,
+        options: kizra_option_choices(EXTENSIONS_TAB_OPTIONS),
+        selected: tab.into(),
         files: USER,
         on_select: Some(Arc::new(
             |option_id: &str, this: &mut SettingsWindow, _window: &mut Window, _cx: &mut App| {
@@ -5541,7 +5579,7 @@ fn kizra_extensions_page(cx: &App, tab: &str) -> SettingsPage {
                 .unwrap_or_default();
             let toggle_extension_id = row.id.clone();
             let (options, selected, on_select) = (
-                EXTENSION_ENABLED_OPTIONS.to_vec(),
+                kizra_option_choices(EXTENSION_ENABLED_OPTIONS),
                 if row.enabled { "enabled" } else { "disabled" },
                 Some(Arc::new(
                     move |option_id: &str,
@@ -5574,7 +5612,7 @@ fn kizra_extensions_page(cx: &App, tab: &str) -> SettingsPage {
                 title: row.name.clone().into(),
                 description: Some(description.into()),
                 options,
-                selected,
+                selected: selected.into(),
                 files: USER,
                 on_select,
                 focus_handle: Some(cx.focus_handle()),
@@ -6554,6 +6592,11 @@ pub mod test {
                 custom_agent_form: None,
                 external_agent_add_focus_handle: cx.focus_handle(),
                 skill_creator_page: None,
+                kizra_extension_search: None,
+                kizra_extension_search_open: false,
+                kizra_extensions_rebuild_pending: false,
+                kizra_pending_nav_page: None,
+                kizra_extensions_tab: "installed",
             }
         }
     }
@@ -8810,28 +8853,28 @@ pub mod test {
             title: SharedString::from(title),
             description: Some(SharedString::from("A Kizra test row.")),
             options: vec![
-                kizra_fork::settings_page::SettingsOption {
-                    id: "off",
-                    label: "Off",
+                KizraOptionChoice {
+                    id: "off".into(),
+                    label: "Off".into(),
                     disabled: false,
                 },
-                kizra_fork::settings_page::SettingsOption {
-                    id: "ask",
-                    label: "Ask",
+                KizraOptionChoice {
+                    id: "ask".into(),
+                    label: "Ask".into(),
                     disabled: false,
                 },
-                kizra_fork::settings_page::SettingsOption {
-                    id: "allow-all",
-                    label: "Allow all",
+                KizraOptionChoice {
+                    id: "allow-all".into(),
+                    label: "Allow all".into(),
                     disabled: false,
                 },
-                kizra_fork::settings_page::SettingsOption {
-                    id: "autopilot",
-                    label: "Autopilot",
+                KizraOptionChoice {
+                    id: "autopilot".into(),
+                    label: "Autopilot".into(),
                     disabled: false,
                 },
             ],
-            selected,
+            selected: selected.into(),
             files: USER,
             on_select: None,
             focus_handle: None,
@@ -8907,7 +8950,7 @@ pub mod test {
             );
             match &settings_window.pages[0].items[1] {
                 SettingsPageItem::KizraOptions(row) => {
-                    assert_eq!(row.selected, "ask");
+                    assert_eq!(row.selected.as_ref(), "ask");
                     assert_eq!(row.options.len(), 4);
                 }
                 item => panic!("unexpected item: {item:?}"),
@@ -8923,11 +8966,11 @@ pub mod test {
             SettingsPageItem::KizraOptions(row) => {
                 assert_eq!(row.id, "kizra_extensions_tab");
                 assert_eq!(row.title, "Extensions");
-                assert_eq!(row.selected, "installed");
+                assert_eq!(row.selected.as_ref(), "installed");
                 assert_eq!(
                     row.options
                         .iter()
-                        .map(|option| (option.id, option.label))
+                        .map(|option| (option.id.as_ref(), option.label.as_ref()))
                         .collect::<Vec<_>>(),
                     vec![("installed", "Installed"), ("vscode", "VS Code (Open VSX)"),]
                 );
@@ -8955,7 +8998,7 @@ pub mod test {
         match &page.items[0] {
             SettingsPageItem::KizraOptions(row) => {
                 assert_eq!(row.id, "kizra_extensions_tab");
-                assert_eq!(row.selected, "vscode");
+                assert_eq!(row.selected.as_ref(), "vscode");
             }
             item => panic!("first item should be the tab row: {item:?}"),
         }
