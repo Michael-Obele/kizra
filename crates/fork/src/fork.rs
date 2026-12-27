@@ -14,6 +14,7 @@ pub mod copilotignore;
 pub mod custom_agents;
 pub mod extensions;
 pub mod fonts;
+pub mod git_publish;
 pub mod markdown_preview;
 pub mod markdown_preview_css;
 pub mod new_thread_button;
@@ -40,6 +41,7 @@ pub const FORK_NAME: &str = "Kizra";
 /// registers its own settings and checks its own enable flag where it is used,
 /// so a disabled feature costs nothing at startup.
 pub fn init(cx: &mut App) {
+    git_publish::init(cx);
     markdown_preview::init(cx);
     markdown_preview_css::init(cx);
     permissions::init(cx);

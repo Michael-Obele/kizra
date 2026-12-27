@@ -6,8 +6,8 @@ use gpui::{App, ReadGlobal as _};
 
 use crate::{
     chat_participants, chat_sticky, checkpoints, copilotignore, custom_agents, extensions, fonts,
-    markdown_preview, markdown_preview_css, new_thread_button, permissions, prompt_files,
-    skills_dirs, slash_prompts, vscode, vscode_import, zoom,
+    git_publish, markdown_preview, markdown_preview_css, new_thread_button, permissions,
+    prompt_files, skills_dirs, slash_prompts, vscode, vscode_import, zoom,
 };
 
 /// One selectable option in a segmented settings row.
@@ -213,6 +213,7 @@ binary_option_fns!(
 );
 binary_option_fns!(checkpoints_current, checkpoints_set_option, checkpoints);
 binary_option_fns!(fonts_current, fonts_set_option, fonts);
+binary_option_fns!(git_publish_current, git_publish_set_option, git_publish);
 binary_option_fns!(app_zoom_current, app_zoom_set_option, zoom);
 
 const ZOOM_SCOPE_OPTIONS: &[SettingsOption] = &[
@@ -686,7 +687,7 @@ fn title_bar_font_size_set_option(option_id: &str, cx: &mut App) -> bool {
     true
 }
 
-const FEATURES: [Feature; 25] = [
+const FEATURES: [Feature; 26] = [
     Feature {
         id: "permissions_presets_enabled",
         title: "Permission Presets",
@@ -952,6 +953,17 @@ const FEATURES: [Feature; 25] = [
         exact_current: Some(title_bar_font_size_exact),
     },
     Feature {
+        id: "git_publish_enabled",
+        title: "Git Publish",
+        description: "Publish a new repository that has no remote yet: create it on GitHub with gh, or add any remote by URL, then push. Turn off to restore the plain push error.",
+        is_enabled: git_publish::enabled,
+        set_enabled: git_publish::set_enabled,
+        options: OFF_ON_OPTIONS,
+        current: git_publish_current,
+        set_option: git_publish_set_option,
+        exact_current: None,
+    },
+    Feature {
         id: "fonts_enabled",
         title: "Imported Fonts",
         description: "Import .ttf, .otf and .ttc files on this page; they appear in every font picker. A removed font stays loaded until restart. Imported fonts stay loaded until restart when turned off.",
@@ -1097,6 +1109,7 @@ mod tests {
                 "file_nesting_enabled",
                 "fonts_enabled",
                 "git_panel_tree_view",
+                "git_publish_enabled",
                 "markdown_custom_css_enabled",
                 "markdown_in_tab_preview_enabled",
                 "markdown_preview_parity_enabled",
@@ -1167,6 +1180,7 @@ mod tests {
         assert!(feature("chat_participants_enabled").is_some());
         assert!(feature("chat_checkpoints_enabled").is_some());
         assert!(feature("fonts_enabled").is_some());
+        assert!(feature("git_publish_enabled").is_some());
         assert!(feature("file_nesting_enabled").is_some());
         assert!(feature("git_panel_tree_view").is_some());
         assert!(feature("chat_content_width").is_some());
@@ -1175,7 +1189,7 @@ mod tests {
         assert!(feature("project_panel_font_size").is_some());
         assert!(feature("title_bar_font_size").is_some());
         assert!(feature("zoom_scope").is_some());
-        assert_eq!(FEATURES.len(), 25);
+        assert_eq!(FEATURES.len(), 26);
         assert!(feature("Permission Presets").is_none());
         assert!(feature("").is_none());
     }
@@ -1345,6 +1359,7 @@ mod tests {
             "chat_checkpoints_enabled",
             "file_nesting_enabled",
             "fonts_enabled",
+            "git_publish_enabled",
             "app_zoom_enabled",
         ] {
             let feature = feature(id).expect("binary feature");

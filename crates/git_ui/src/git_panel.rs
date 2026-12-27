@@ -5413,6 +5413,9 @@ impl GitPanel {
             }
         };
         let remote = self.get_remote(select_remote, true, window, cx);
+        let publish_workdir = repo.read(cx).work_directory_abs_path.to_path_buf();
+        let publish_branch_name = branch.name().to_owned();
+        let publish_is_local = !self.project.read(cx).is_remote();
 
         cx.spawn_in(window, async move |this, cx| {
             let _clear_pending_remote_operation = cx.on_drop(&this, |this, cx| {
@@ -5422,12 +5425,33 @@ impl GitPanel {
             let remote = match remote.await {
                 Ok(Some(remote)) => remote,
                 Ok(None) => {
-                    this.update(cx, |this, cx| {
-                        this.show_error_toast(
-                            "push",
-                            anyhow::anyhow!("No remote available to push to. Add a remote to be able to publish changes."),
-                            cx,
-                        )
+                    // get_remote returns None both for a cancelled picker
+                    // and for zero remotes; only the latter may publish.
+                    let remotes_receiver =
+                        repo.update(cx, |repo, _cx| repo.get_remotes(None, true));
+                    let has_no_remotes =
+                        matches!(remotes_receiver.await, Ok(Ok(remotes)) if remotes.is_empty());
+                    let publish_workdir = publish_workdir.clone();
+                    let publish_branch_name = publish_branch_name.clone();
+                    this.update_in(cx, move |panel, window, cx| {
+                        if publish_is_local
+                            && has_no_remotes
+                            && kizra_fork::git_publish::enabled(cx)
+                        {
+                            kizra_fork::git_publish::open_publish_modal(
+                                panel.workspace.clone(),
+                                publish_workdir,
+                                publish_branch_name,
+                                window,
+                                cx,
+                            );
+                        } else {
+                            panel.show_error_toast(
+                                "push",
+                                anyhow::anyhow!("No remote available to push to. Add a remote to be able to publish changes."),
+                                cx,
+                            )
+                        }
                     })
                     .ok();
                     return Ok(());
