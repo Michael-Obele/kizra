@@ -178,6 +178,10 @@ impl TryFrom<&ThemeColor> for gpui::Rgba {
 pub struct ThemeSettingsContent {
     /// The default font size for text in the UI.
     pub ui_font_size: Option<FontSize>,
+    /// The font size for entries in the project panel. Falls back to the UI font size if unset.
+    pub project_panel_font_size: Option<FontSize>,
+    /// The font size for text in the title bar. Falls back to the UI font size if unset.
+    pub title_bar_font_size: Option<FontSize>,
     /// The name of a font to use for rendering in the UI.
     pub ui_font_family: Option<FontFamilyName>,
     /// The font fallbacks to use for rendering in the UI.
@@ -1525,5 +1529,20 @@ mod tests {
             Some(FontWeightContent::NORMAL.0 as f64),
             "FontWeightContent should have default of 400.0"
         );
+    }
+
+    #[test]
+    fn test_panel_font_sizes_deserialize_top_level() {
+        let content: ThemeSettingsContent = serde_json::from_value(json!({
+            "project_panel_font_size": 16,
+            "title_bar_font_size": 12.5,
+        }))
+        .unwrap();
+        assert_eq!(content.project_panel_font_size, Some(FontSize(16.0)));
+        assert_eq!(content.title_bar_font_size, Some(FontSize(12.5)));
+
+        let content: ThemeSettingsContent = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(content.project_panel_font_size, None);
+        assert_eq!(content.title_bar_font_size, None);
     }
 }

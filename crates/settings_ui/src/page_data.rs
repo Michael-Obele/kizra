@@ -1099,7 +1099,7 @@ fn appearance_page() -> SettingsPage {
         ]
     }
 
-    fn ui_font_section() -> [SettingsPageItem; 6] {
+    fn ui_font_section() -> [SettingsPageItem; 8] {
         [
             SettingsPageItem::SectionHeader("UI Font"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -1125,6 +1125,46 @@ fn appearance_page() -> SettingsPage {
                     pick: |settings_content| settings_content.theme.ui_font_size.as_ref(),
                     write: |settings_content, value, _| {
                         settings_content.theme.ui_font_size = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Project Panel Font Size",
+                description: "Font size for entries in the project panel. Falls back to the regular UI font size.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("project_panel_font_size"),
+                    pick: |settings_content| {
+                        settings_content
+                            .theme
+                            .project_panel_font_size
+                            .as_ref()
+                            .or(settings_content.theme.ui_font_size.as_ref())
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content.theme.project_panel_font_size = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Title Bar Font Size",
+                description: "Font size for text in the title bar. Falls back to the regular UI font size.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("title_bar_font_size"),
+                    pick: |settings_content| {
+                        settings_content
+                            .theme
+                            .title_bar_font_size
+                            .as_ref()
+                            .or(settings_content.theme.ui_font_size.as_ref())
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content.theme.title_bar_font_size = value;
                     },
                 }),
                 metadata: None,

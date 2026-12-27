@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const FORK_CONFIG_FILE: &str = "kizra-fork.json";
 const MAX_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
 const FORK_CONFIG_BACKUP_FILE: &str = "kizra-fork.json.corrupt";
-pub(crate) const KNOWN_TOGGLE_KEYS: [&str; 16] = [
+pub(crate) const KNOWN_TOGGLE_KEYS: [&str; 17] = [
     "permissions_presets_enabled",
     "markdown_preview_parity_enabled",
     "markdown_custom_css_enabled",
@@ -25,7 +25,15 @@ pub(crate) const KNOWN_TOGGLE_KEYS: [&str; 16] = [
     "chat_participants_enabled",
     "chat_checkpoints_enabled",
     "fonts_enabled",
+    "app_zoom_enabled",
 ];
+
+/// Numeric setting keys persisted in the fork config.
+///
+/// Like string modes, a corrupt-config repair drops these so the value
+/// fails closed to its getter's default (the app zoom level falls back
+/// to 1.0) instead of silently keeping the pre-repair value.
+const NUMBER_KEYS: [&str; 1] = ["app_zoom_level"];
 
 /// String mode keys (some mirrored by legacy boolean toggles).
 ///
@@ -54,6 +62,9 @@ fn drop_string_mode_keys(object: &mut serde_json::Map<String, serde_json::Value>
         object.remove(key);
     }
     for key in STRING_LIST_KEYS {
+        object.remove(key);
+    }
+    for key in NUMBER_KEYS {
         object.remove(key);
     }
 }
@@ -221,6 +232,7 @@ pub fn load_bool(key: &str) -> bool {
 fn write_merged_config(
     existing: Option<&str>,
     merged: Option<(String, bool)>,
+    mut cx: Option<&mut gpui::App>,
 ) -> bool {
     let path = config_file_path();
     let Some((contents, repaired)) = merged else {
@@ -237,7 +249,18 @@ fn write_merged_config(
             return false;
         }
     }
-    write_config_atomically(&path, &contents)
+    let written = write_config_atomically(&path, &contents);
+    // A repair forces every toggle off and drops mode/numeric keys on disk;
+    // sync the zoom globals (the only numeric-key owner) so the in-memory
+    // state cannot disagree with the repaired file. Callers without an App
+    // handle (`save_bool`) skip this; their own `set_enabled` writes the
+    // global afterwards, and zoom's `set_enabled` does too.
+    if written && repaired {
+        if let Some(cx) = cx.as_deref_mut() {
+            crate::zoom::sync_after_config_repair(cx);
+        }
+    }
+    written
 }
 
 fn read_existing_config() -> Option<Option<String>> {
@@ -257,7 +280,7 @@ pub fn save_bool(key: &str, value: bool) -> bool {
         return false;
     };
     let merged = merge_bool_or_repair(existing.as_deref().unwrap_or("{}"), key, value);
-    write_merged_config(existing.as_deref(), merged)
+    write_merged_config(existing.as_deref(), merged, None)
 }
 
 /// Reads a persisted string setting, returning `None` when absent or invalid.
@@ -281,12 +304,12 @@ pub fn get_string(key: &str, _cx: &gpui::App) -> Option<String> {
 }
 
 /// Writes a persisted string setting atomically, preserving other keys.
-pub fn set_string(key: &str, value: &str, _cx: &mut gpui::App) -> bool {
+pub fn set_string(key: &str, value: &str, cx: &mut gpui::App) -> bool {
     let Some(existing) = read_existing_config() else {
         return false;
     };
     let merged = merge_string_or_repair(existing.as_deref().unwrap_or("{}"), key, value);
-    write_merged_config(existing.as_deref(), merged)
+    write_merged_config(existing.as_deref(), merged, Some(cx))
 }
 
 /// Writes a string setting and a boolean toggle in one atomic merge.
@@ -299,7 +322,7 @@ pub fn set_string_and_bool(
     string_value: &str,
     bool_key: &str,
     value: bool,
-    _cx: &mut gpui::App,
+    cx: &mut gpui::App,
 ) -> bool {
     let Some(existing) = read_existing_config() else {
         return false;
@@ -311,7 +334,30 @@ pub fn set_string_and_bool(
         bool_key,
         value,
     );
-    write_merged_config(existing.as_deref(), merged)
+    write_merged_config(existing.as_deref(), merged, Some(cx))
+}
+
+/// Reads a persisted numeric setting, returning `None` when absent, wrong-typed,
+/// or corrupt. Range/step validation belongs to the owning feature's getter.
+pub fn get_f64(key: &str, _cx: &gpui::App) -> Option<f64> {
+    let path = config_file_path();
+    match read_regular_config(&path) {
+        Ok(Some(contents)) => parse_f64(&contents, key),
+        Ok(None) => None,
+        Err(error) => {
+            log::warn!("kizra-fork: failed to read {}: {error}", path.display());
+            None
+        }
+    }
+}
+
+/// Writes a persisted numeric setting atomically, preserving other keys.
+pub fn set_f64(key: &str, value: f64, cx: &mut gpui::App) -> bool {
+    let Some(existing) = read_existing_config() else {
+        return false;
+    };
+    let merged = merge_f64_or_repair(existing.as_deref().unwrap_or("{}"), key, value);
+    write_merged_config(existing.as_deref(), merged, Some(cx))
 }
 
 /// Reads a persisted string-list setting, returning an empty list when absent,
@@ -330,12 +376,12 @@ pub fn get_string_list(key: &str, _cx: &gpui::App) -> Vec<String> {
 }
 
 /// Writes a persisted string-list setting atomically, preserving other keys.
-pub fn set_string_list(key: &str, values: &[String], _cx: &mut gpui::App) -> bool {
+pub fn set_string_list(key: &str, values: &[String], cx: &mut gpui::App) -> bool {
     let Some(existing) = read_existing_config() else {
         return false;
     };
     let merged = merge_string_list_or_repair(existing.as_deref().unwrap_or("{}"), key, values);
-    write_merged_config(existing.as_deref(), merged)
+    write_merged_config(existing.as_deref(), merged, Some(cx))
 }
 
 pub(crate) fn parse_string_list(contents: &str, key: &str) -> Vec<String> {
@@ -392,6 +438,52 @@ pub(crate) fn merge_string_list_or_repair(
     }
     drop_string_mode_keys(&mut object);
     object.insert(key.to_string(), array);
+    serde_json::to_string_pretty(&serde_json::Value::Object(object))
+        .ok()
+        .map(|contents| (contents, true))
+}
+
+pub(crate) fn parse_f64(contents: &str, key: &str) -> Option<f64> {
+    let value: serde_json::Value = match serde_json::from_str(contents) {
+        Ok(value) => value,
+        Err(error) => {
+            log::warn!("kizra-fork: invalid {FORK_CONFIG_FILE}: {error}");
+            return None;
+        }
+    };
+    let Some(object) = value.as_object() else {
+        log::warn!("kizra-fork: invalid {FORK_CONFIG_FILE}: expected a JSON object");
+        return None;
+    };
+    match object.get(key) {
+        Some(value) => match value.as_f64() {
+            Some(number) if number.is_finite() => Some(number),
+            _ => {
+                log::warn!("kizra-fork: invalid {FORK_CONFIG_FILE}: expected a number");
+                None
+            }
+        },
+        None => None,
+    }
+}
+
+pub(crate) fn merge_f64_or_repair(existing: &str, key: &str, value: f64) -> Option<(String, bool)> {
+    let number = serde_json::json!(value);
+    if let Some(mut object) = parse_valid_object(existing) {
+        object.insert(key.to_string(), number);
+        return serde_json::to_string_pretty(&object)
+            .ok()
+            .map(|contents| (contents, false));
+    }
+    let mut object = serde_json::from_str::<serde_json::Value>(existing)
+        .ok()
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    for known in KNOWN_TOGGLE_KEYS {
+        object.insert(known.to_string(), serde_json::Value::Bool(false));
+    }
+    drop_string_mode_keys(&mut object);
+    object.insert(key.to_string(), number);
     serde_json::to_string_pretty(&serde_json::Value::Object(object))
         .ok()
         .map(|contents| (contents, true))
@@ -668,7 +760,8 @@ mod tests {
         assert!(KNOWN_TOGGLE_KEYS.contains(&"chat_checkpoints_enabled"));
         assert!(KNOWN_TOGGLE_KEYS.contains(&"markdown_custom_css_enabled"));
         assert!(KNOWN_TOGGLE_KEYS.contains(&"fonts_enabled"));
-        assert_eq!(KNOWN_TOGGLE_KEYS.len(), 16);
+        assert!(KNOWN_TOGGLE_KEYS.contains(&"app_zoom_enabled"));
+        assert_eq!(KNOWN_TOGGLE_KEYS.len(), 17);
         let contents = r#"{"permissions_presets_enabled": "false"}"#;
         for key in KNOWN_TOGGLE_KEYS {
             assert!(!parse_bool(contents, key), "{key} should fail closed");
@@ -831,6 +924,39 @@ mod tests {
         assert_eq!(parse_string(&contents, "markdown_source_button_side"), None);
         assert!(parse_bool(&contents, "vscode_extensions_enabled"));
         assert!(!parse_bool(&contents, "chat_sticky_scroll_enabled"));
+    }
+
+    #[test]
+    fn test_parse_f64_round_trips_and_invalid_is_none() {
+        assert_eq!(parse_f64("{}", "app_zoom_level"), None);
+        assert_eq!(parse_f64(r#"{"app_zoom_level": 1.3}"#, "app_zoom_level"), Some(1.3));
+        assert_eq!(parse_f64(r#"{"app_zoom_level": "1.3"}"#, "app_zoom_level"), None);
+        assert_eq!(parse_f64("not json", "app_zoom_level"), None);
+        assert_eq!(parse_f64("[]", "app_zoom_level"), None);
+    }
+
+    #[test]
+    fn test_merge_f64_or_repair_drops_zoom_level_on_repair_only() {
+        let (contents, repaired) =
+            merge_f64_or_repair(r#"{"other": 7}"#, "app_zoom_level", 1.5)
+                .expect("valid merge");
+        assert!(!repaired);
+        assert_eq!(parse_f64(&contents, "app_zoom_level"), Some(1.5));
+
+        let corrupt = r#"{"permissions_presets_enabled": "no", "app_zoom_level": 1.8}"#;
+        let (contents, repaired) =
+            merge_f64_or_repair(corrupt, "app_zoom_level", 0.7)
+                .expect("repair produces JSON");
+        assert!(repaired);
+        assert_eq!(parse_f64(&contents, "app_zoom_level"), Some(0.7));
+        assert!(!parse_bool(&contents, "app_zoom_enabled"));
+
+        // A bool repair drops the numeric key so zoom fails closed to 1.0.
+        let (contents, repaired) =
+            merge_bool_or_repair(corrupt, "chat_sticky_scroll_enabled", true)
+                .expect("repair produces JSON");
+        assert!(repaired);
+        assert_eq!(parse_f64(&contents, "app_zoom_level"), None);
     }
 
     #[test]

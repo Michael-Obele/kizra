@@ -9556,6 +9556,7 @@ dependencies = [
  "smol",
  "text",
  "theme",
+ "theme_settings",
  "ui",
  "util",
  "workspace",

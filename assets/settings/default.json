@@ -87,6 +87,10 @@
   "ui_font_weight": 400,
   // The default font size for text in the UI
   "ui_font_size": 14,
+  // The font size for entries in the project panel. Falls back to the UI font size if unset.
+  "project_panel_font_size": null,
+  // The font size for text in the title bar. Falls back to the UI font size if unset.
+  "title_bar_font_size": null,
   // The font family for agent responses in the agent panel. Falls back to the UI font family if unset.
   "agent_ui_font_family": null,
   // The default font size for agent responses in the agent panel. Falls back to the UI font size if unset.

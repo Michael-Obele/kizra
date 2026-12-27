@@ -48,6 +48,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use theme::ActiveTheme;
+use theme_settings::ThemeSettings;
 use ui::{
     Avatar, ButtonLike, ContextMenu, ContextMenuEntry, IconWithIndicator, Indicator, PopoverMenu,
     PopoverMenuHandle, TintColor, Tooltip, prelude::*, utils::platform_title_bar_height,
@@ -466,6 +467,17 @@ impl Render for TitleBar {
     }
 }
 
+// Title-bar project/branch labels use the small label size (0.75rem); the
+// title bar setting is a rem base like `ui_font_size`, so scale that
+// baseline by title-bar/ui to keep the unset case pixel-identical.
+fn title_bar_label_size(cx: &App) -> LabelSize {
+    let theme_settings = ThemeSettings::get_global(cx);
+    LabelSize::Custom(gpui::rems(
+        0.75 * theme_settings.title_bar_font_size(cx).as_f32()
+            / theme_settings.ui_font_size(cx).as_f32(),
+    ))
+}
+
 impl TitleBar {
     pub fn new(
         id: impl Into<ElementId>,
@@ -873,7 +885,7 @@ impl TitleBar {
             })
             .trigger_with_tooltip(
                 Button::new("project_name_trigger", display_name)
-                    .label_size(LabelSize::Small)
+                    .label_size(title_bar_label_size(cx))
                     .tab_index(0isize)
                     .when(self.worktree_count(cx) > 1, |this| {
                         this.end_icon(
@@ -925,7 +937,7 @@ impl TitleBar {
             })
             .trigger_with_tooltip(
                 Button::new("project_name_trigger", display_name)
-                    .label_size(LabelSize::Small)
+                    .label_size(title_bar_label_size(cx))
                     .tab_index(0isize)
                     .when(self.worktree_count(cx) > 1, |this| {
                         this.end_icon(
@@ -1028,7 +1040,7 @@ impl TitleBar {
                 .trigger_with_tooltip(
                     Button::new("worktree_picker_trigger", display_label)
                         .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                        .label_size(LabelSize::Small)
+                        .label_size(title_bar_label_size(cx))
                         .color(Color::Muted)
                         .tab_index(0isize)
                         .loading(is_creating)
@@ -1061,7 +1073,7 @@ impl TitleBar {
                 let trigger = if is_detached_head {
                     Button::new("project_branch_trigger", "Create Branch")
                         .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                        .label_size(LabelSize::Small)
+                        .label_size(title_bar_label_size(cx))
                         .tab_index(0isize)
                         .start_icon(
                             Icon::new(IconName::GitBranchPlus)
@@ -1071,7 +1083,7 @@ impl TitleBar {
                 } else {
                     Button::new("project_branch_trigger", branch_name)
                         .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                        .label_size(LabelSize::Small)
+                        .label_size(title_bar_label_size(cx))
                         .color(Color::Muted)
                         .tab_index(0isize)
                         .start_icon(
@@ -1112,6 +1124,7 @@ impl TitleBar {
         }
 
         let show_separator = worktree_button.is_some() && branch_picker.is_some();
+        let separator_label_size = title_bar_label_size(cx);
 
         Some(
             h_flex()
@@ -1120,7 +1133,7 @@ impl TitleBar {
                 .when(show_separator, |this| {
                     this.child(
                         Label::new("/")
-                            .size(LabelSize::Small)
+                            .size(separator_label_size)
                             .color(Color::Muted)
                             .alpha(0.25),
                     )

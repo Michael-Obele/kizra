@@ -42,6 +42,12 @@ pub struct ThemeSettings {
     ///
     /// Changing this will impact the size of all UI elements.
     ui_font_size: Pixels,
+    /// The font size used for entries in the project panel.
+    /// Falls back to the UI font size if unset.
+    project_panel_font_size: Option<Pixels>,
+    /// The font size used for text in the title bar.
+    /// Falls back to the UI font size if unset.
+    title_bar_font_size: Option<Pixels>,
     /// The font used for UI elements.
     pub ui_font: Font,
     /// The font size used for buffers, and the terminal.
@@ -393,6 +399,30 @@ impl ThemeSettings {
         clamp_font_size(font_size)
     }
 
+    /// Returns the project panel font size. Falls back to the UI font size if unset.
+    ///
+    /// An explicit setting is a rem base like `ui_font_size`, so it scales
+    /// with the effective UI size (e.g. under the temporary zoom override)
+    /// exactly like the fallback does; the unset case is unchanged.
+    pub fn project_panel_font_size(&self, cx: &App) -> Pixels {
+        match self.project_panel_font_size {
+            Some(size) => scale_panel_font_size(size, self, cx),
+            None => self.ui_font_size(cx),
+        }
+    }
+
+    /// Returns the title bar font size. Falls back to the UI font size if unset.
+    ///
+    /// An explicit setting is a rem base like `ui_font_size`, so it scales
+    /// with the effective UI font size (e.g. under the temporary zoom
+    /// override) exactly like the fallback does; the unset case is unchanged.
+    pub fn title_bar_font_size(&self, cx: &App) -> Pixels {
+        match self.title_bar_font_size {
+            Some(size) => scale_panel_font_size(size, self, cx),
+            None => self.ui_font_size(cx),
+        }
+    }
+
     /// Returns the agent panel font size. Falls back to the UI font size if unset.
     pub fn agent_ui_font_size(&self, cx: &App) -> Pixels {
         cx.try_global::<AgentUiFontSize>()
@@ -486,6 +516,14 @@ impl ThemeSettings {
     /// Use [`Self::ui_font_size`] to get the real font size.
     pub fn ui_font_size_settings(&self) -> Pixels {
         self.ui_font_size
+    }
+
+    pub fn project_panel_font_size_settings(&self) -> Option<Pixels> {
+        self.project_panel_font_size
+    }
+
+    pub fn title_bar_font_size_settings(&self) -> Option<Pixels> {
+        self.title_bar_font_size
     }
 
     /// Returns the agent font size, read from the settings.
@@ -706,6 +744,22 @@ pub fn clamp_font_size(size: Pixels) -> Pixels {
     size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
 }
 
+/// Scales an explicit per-panel font size (a rem base, like `ui_font_size`)
+/// by the effective/raw UI ratio so temporary UI zoom applies to it just
+/// as it does to the unset fallback. Falls back to the clamped size itself
+/// when the raw UI size cannot be a divisor.
+fn scale_panel_font_size(size: Pixels, settings: &ThemeSettings, cx: &App) -> Pixels {
+    let size = clamp_font_size(size);
+    let raw_ui_font_size = settings.ui_font_size;
+    if raw_ui_font_size.as_f32() > 0.0 {
+        clamp_font_size(px(
+            size.as_f32() * settings.ui_font_size(cx).as_f32() / raw_ui_font_size.as_f32(),
+        ))
+    } else {
+        size
+    }
+}
+
 fn font_fallbacks_from_settings(
     fallbacks: Option<Vec<settings::FontFamilyName>>,
 ) -> Option<FontFallbacks> {
@@ -727,6 +781,8 @@ impl settings::Settings for ThemeSettings {
         let icon_theme_selection: IconThemeSelection = content.icon_theme.clone().unwrap().into();
         Self {
             ui_font_size: clamp_font_size(content.ui_font_size.unwrap().into_gpui()),
+            project_panel_font_size: content.project_panel_font_size.map(|size| size.into_gpui()),
+            title_bar_font_size: content.title_bar_font_size.map(|size| size.into_gpui()),
             ui_font: Font {
                 family: content.ui_font_family.as_ref().unwrap().0.clone().into(),
                 features: content.ui_font_features.clone().unwrap().into_gpui(),

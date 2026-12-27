@@ -40,6 +40,20 @@
       "ctrl-alt-shift-s": "workspace::ToggleWorktreeSecurity",
     },
   },
+  // Kizra app-wide zoom. No context: gpui treats context-free bindings as
+  // deepest-depth, and later bindings win depth ties, so placed after the
+  // buffer-zoom block above (app zoom wins Ctrl/Cmd +/- over buffer zoom;
+  // buffer zoom remains available via palette actions) but before the
+  // ImageViewer/Onboarding/Welcome context blocks, which keep priority.
+  {
+    "use_key_equivalents": true,
+    "bindings": {
+      "ctrl-=": "kizra_zoom::ZoomIn",
+      "ctrl-+": "kizra_zoom::ZoomIn",
+      "ctrl--": "kizra_zoom::ZoomOut",
+      "ctrl-0": "kizra_zoom::ResetZoom",
+    },
+  },
   {
     "context": "Picker || menu",
     "bindings": {

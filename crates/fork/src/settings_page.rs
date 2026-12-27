@@ -5,7 +5,7 @@ use gpui::App;
 use crate::{
     chat_participants, chat_sticky, checkpoints, copilotignore, custom_agents, extensions, fonts,
     markdown_preview, markdown_preview_css, new_thread_button, permissions, prompt_files,
-    skills_dirs, slash_prompts, vscode, vscode_import,
+    skills_dirs, slash_prompts, vscode, vscode_import, zoom,
 };
 
 /// One selectable option in a segmented settings row.
@@ -43,6 +43,10 @@ struct Feature {
     options: &'static [SettingsOption],
     current: fn(&App) -> &'static str,
     set_option: fn(&str, &mut App) -> bool,
+    /// Exact-match current option for rows whose `current` is approximate
+    /// (nearest preset). `Some` rows no-op a re-selection only on an exact
+    /// value match; `None` rows keep the `current()` guard.
+    exact_current: Option<fn(&App) -> Option<&'static str>>,
 }
 
 const OFF_ON_OPTIONS: &[SettingsOption] = &[
@@ -207,6 +211,7 @@ binary_option_fns!(
 );
 binary_option_fns!(checkpoints_current, checkpoints_set_option, checkpoints);
 binary_option_fns!(fonts_current, fonts_set_option, fonts);
+binary_option_fns!(app_zoom_current, app_zoom_set_option, zoom);
 
 fn permissions_current(cx: &App) -> &'static str {
     permissions::option_id_for_preset(
@@ -437,7 +442,159 @@ fn markdown_preview_width_set_option(option_id: &str, cx: &mut App) -> bool {
     }
 }
 
-const FEATURES: [Feature; 20] = [
+const PANEL_FONT_SIZE_OPTIONS: &[SettingsOption] = &[
+    SettingsOption {
+        id: "small12",
+        label: "Small (12)",
+        disabled: false,
+    },
+    SettingsOption {
+        id: "default14",
+        label: "Default (14)",
+        disabled: false,
+    },
+    SettingsOption {
+        id: "large16",
+        label: "Large (16)",
+        disabled: false,
+    },
+    SettingsOption {
+        id: "xl18",
+        label: "Extra large (18)",
+        disabled: false,
+    },
+];
+
+fn panel_font_size_preset_value(option_id: &str) -> Option<f32> {
+    match option_id {
+        "small12" => Some(12.0),
+        "default14" => Some(14.0),
+        "large16" => Some(16.0),
+        "xl18" => Some(18.0),
+        _ => None,
+    }
+}
+
+fn nearest_panel_font_size_option(value: f32) -> &'static str {
+    const PRESETS: [(&str, f32); 4] = [
+        ("small12", 12.0),
+        ("default14", 14.0),
+        ("large16", 16.0),
+        ("xl18", 18.0),
+    ];
+    PRESETS
+        .iter()
+        .min_by(|left, right| {
+            (left.1 - value)
+                .abs()
+                .partial_cmp(&(right.1 - value).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|preset| preset.0)
+        .unwrap_or("default14")
+}
+
+fn effective_panel_font_size(panel_font_size: Option<settings::FontSize>, cx: &App) -> f32 {
+    let theme = &settings::SettingsStore::global(cx).merged_settings().theme;
+    panel_font_size
+        .or(theme.ui_font_size)
+        .map(|size| size.0)
+        .unwrap_or(14.0)
+}
+
+// The bool arms only satisfy `Feature`; they map above-small to enabled and
+// the smallest preset to disabled. The segmented options are the real
+// control. Panel sizes live in the general settings file (`project_panel_
+// font_size` / `title_bar_font_size` top-level keys), not kizra-fork.json;
+// these rows mirror them on the Kizra page, following the file-nesting row.
+fn project_panel_font_size_current(cx: &App) -> &'static str {
+    let panel_font_size = settings::SettingsStore::global(cx)
+        .merged_settings()
+        .theme
+        .project_panel_font_size;
+    nearest_panel_font_size_option(effective_panel_font_size(panel_font_size, cx))
+}
+
+fn project_panel_font_size_enabled(cx: &App) -> bool {
+    project_panel_font_size_current(cx) != "small12"
+}
+
+fn project_panel_font_size_set_enabled(enabled: bool, cx: &mut App) -> bool {
+    project_panel_font_size_set_option(if enabled { "default14" } else { "small12" }, cx)
+}
+
+fn project_panel_font_size_set_option(option_id: &str, cx: &mut App) -> bool {
+    let Some(value) = panel_font_size_preset_value(option_id) else {
+        return false;
+    };
+    settings::SettingsStore::global(cx).update_settings_file(
+        <dyn fs::Fs>::global(cx),
+        move |content, _| {
+            content.theme.project_panel_font_size = Some(settings::FontSize::from(value));
+        },
+    );
+    true
+}
+
+fn title_bar_font_size_current(cx: &App) -> &'static str {
+    let title_bar_font_size = settings::SettingsStore::global(cx)
+        .merged_settings()
+        .theme
+        .title_bar_font_size;
+    nearest_panel_font_size_option(effective_panel_font_size(title_bar_font_size, cx))
+}
+
+fn title_bar_font_size_enabled(cx: &App) -> bool {
+    title_bar_font_size_current(cx) != "small12"
+}
+
+fn title_bar_font_size_set_enabled(enabled: bool, cx: &mut App) -> bool {
+    title_bar_font_size_set_option(if enabled { "default14" } else { "small12" }, cx)
+}
+
+fn panel_font_size_exact_option(value: f32) -> Option<&'static str> {
+    const PRESETS: [(&str, f32); 4] = [
+        ("small12", 12.0),
+        ("default14", 14.0),
+        ("large16", 16.0),
+        ("xl18", 18.0),
+    ];
+    PRESETS
+        .iter()
+        .find(|preset| (value - preset.1).abs() <= 0.01)
+        .map(|preset| preset.0)
+}
+
+fn project_panel_font_size_exact(cx: &App) -> Option<&'static str> {
+    let panel_font_size = settings::SettingsStore::global(cx)
+        .merged_settings()
+        .theme
+        .project_panel_font_size;
+    panel_font_size_exact_option(effective_panel_font_size(panel_font_size, cx))
+}
+
+fn title_bar_font_size_exact(cx: &App) -> Option<&'static str> {
+    let title_bar_font_size = settings::SettingsStore::global(cx)
+        .merged_settings()
+        .theme
+        .title_bar_font_size;
+    panel_font_size_exact_option(effective_panel_font_size(title_bar_font_size, cx))
+}
+
+fn title_bar_font_size_set_option(option_id: &str, cx: &mut App) -> bool {
+    let Some(value) = panel_font_size_preset_value(option_id) else {
+        return false;
+    };
+    settings::SettingsStore::global(cx).update_settings_file(
+        <dyn fs::Fs>::global(cx),
+        move |content, _| {
+            content.theme.title_bar_font_size = Some(settings::FontSize::from(value));
+        },
+    );
+    true
+}
+
+const FEATURES: [Feature; 23] = [
     Feature {
         id: "permissions_presets_enabled",
         title: "Permission Presets",
@@ -447,6 +604,7 @@ const FEATURES: [Feature; 20] = [
         options: PERMISSION_OPTIONS,
         current: permissions_current,
         set_option: permissions_set_option,
+        exact_current: None,
     },
     Feature {
         id: "markdown_preview_parity_enabled",
@@ -457,6 +615,7 @@ const FEATURES: [Feature; 20] = [
         options: MARKDOWN_PARITY_OPTIONS,
         current: markdown_parity_current,
         set_option: markdown_parity_set_option,
+        exact_current: None,
     },
     Feature {
         id: "markdown_custom_css_enabled",
@@ -467,6 +626,7 @@ const FEATURES: [Feature; 20] = [
         options: MARKDOWN_CSS_OPTIONS,
         current: markdown_css_current,
         set_option: markdown_css_set_option,
+        exact_current: None,
     },
     Feature {
         id: "markdown_in_tab_preview_enabled",
@@ -477,6 +637,7 @@ const FEATURES: [Feature; 20] = [
         options: MARKDOWN_IN_TAB_OPTIONS,
         current: markdown_preview::in_tab_mode,
         set_option: markdown_preview::set_in_tab_mode,
+        exact_current: None,
     },
     Feature {
         id: "markdown_source_button_side",
@@ -487,6 +648,7 @@ const FEATURES: [Feature; 20] = [
         options: MARKDOWN_SOURCE_BUTTON_SIDE_OPTIONS,
         current: markdown_preview::source_button_side,
         set_option: markdown_preview::set_source_button_side,
+        exact_current: None,
     },
     Feature {
         id: "vscode_extensions_enabled",
@@ -497,6 +659,7 @@ const FEATURES: [Feature; 20] = [
         options: VSCODE_EXTENSION_OPTIONS,
         current: vscode::extension_source,
         set_option: vscode::set_extension_source,
+        exact_current: None,
     },
     Feature {
         id: "new_thread_split_button_enabled",
@@ -507,6 +670,7 @@ const FEATURES: [Feature; 20] = [
         options: OFF_ON_OPTIONS,
         current: new_thread_current,
         set_option: new_thread_set_option,
+        exact_current: None,
     },
     Feature {
         id: "chat_sticky_scroll_enabled",
@@ -517,6 +681,7 @@ const FEATURES: [Feature; 20] = [
         options: OFF_ON_OPTIONS,
         current: chat_sticky_current,
         set_option: chat_sticky_set_option,
+        exact_current: None,
     },
     Feature {
         id: "chat_slash_prompts_enabled",
@@ -527,6 +692,7 @@ const FEATURES: [Feature; 20] = [
         options: OFF_ON_OPTIONS,
         current: slash_prompts_current,
         set_option: slash_prompts_set_option,
+        exact_current: None,
     },
     Feature {
         id: "chat_prompt_files_enabled",
@@ -537,6 +703,7 @@ const FEATURES: [Feature; 20] = [
         options: OFF_ON_OPTIONS,
         current: prompt_files_current,
         set_option: prompt_files_set_option,
+        exact_current: None,
     },
     Feature {
         id: "chat_copilotignore_enabled",
@@ -547,6 +714,7 @@ const FEATURES: [Feature; 20] = [
         options: OFF_ON_OPTIONS,
         current: copilotignore_current,
         set_option: copilotignore_set_option,
+        exact_current: None,
     },
     Feature {
         id: "chat_skills_dirs_enabled",
@@ -557,6 +725,7 @@ const FEATURES: [Feature; 20] = [
         options: OFF_ON_OPTIONS,
         current: skills_dirs_current,
         set_option: skills_dirs_set_option,
+        exact_current: None,
     },
     Feature {
         id: "chat_vscode_import_enabled",
@@ -567,6 +736,7 @@ const FEATURES: [Feature; 20] = [
         options: OFF_ON_OPTIONS,
         current: vscode_import_current,
         set_option: vscode_import_set_option,
+        exact_current: None,
     },
     Feature {
         id: "chat_custom_agents_enabled",
@@ -577,6 +747,7 @@ const FEATURES: [Feature; 20] = [
         options: OFF_ON_OPTIONS,
         current: custom_agents_current,
         set_option: custom_agents_set_option,
+        exact_current: None,
     },
     Feature {
         id: "chat_participants_enabled",
@@ -587,6 +758,7 @@ const FEATURES: [Feature; 20] = [
         options: OFF_ON_OPTIONS,
         current: chat_participants_current,
         set_option: chat_participants_set_option,
+        exact_current: None,
     },
     Feature {
         id: "chat_checkpoints_enabled",
@@ -597,6 +769,7 @@ const FEATURES: [Feature; 20] = [
         options: OFF_ON_OPTIONS,
         current: checkpoints_current,
         set_option: checkpoints_set_option,
+        exact_current: None,
     },
     Feature {
         id: "file_nesting_enabled",
@@ -607,6 +780,7 @@ const FEATURES: [Feature; 20] = [
         options: OFF_ON_OPTIONS,
         current: file_nesting_current,
         set_option: file_nesting_set_option,
+        exact_current: None,
     },
     Feature {
         id: "chat_content_width",
@@ -617,6 +791,7 @@ const FEATURES: [Feature; 20] = [
         options: CHAT_CONTENT_WIDTH_OPTIONS,
         current: chat_content_width_current,
         set_option: chat_content_width_set_option,
+        exact_current: None,
     },
     Feature {
         id: "markdown_preview_width",
@@ -627,6 +802,40 @@ const FEATURES: [Feature; 20] = [
         options: MARKDOWN_PREVIEW_WIDTH_OPTIONS,
         current: markdown_preview_width_current,
         set_option: markdown_preview_width_set_option,
+        exact_current: None,
+    },
+    Feature {
+        id: "app_zoom_enabled",
+        title: "App Zoom",
+        description: "Zoom the whole UI with Ctrl/Cmd +/−. The level is remembered between restarts.",
+        is_enabled: zoom::enabled,
+        set_enabled: zoom::set_enabled,
+        options: OFF_ON_OPTIONS,
+        current: app_zoom_current,
+        set_option: app_zoom_set_option,
+        exact_current: None,
+    },
+    Feature {
+        id: "project_panel_font_size",
+        title: "Project Panel Font Size",
+        description: "Font size for entries in the project panel. The exact size is set on the Appearance settings page.",
+        is_enabled: project_panel_font_size_enabled,
+        set_enabled: project_panel_font_size_set_enabled,
+        options: PANEL_FONT_SIZE_OPTIONS,
+        current: project_panel_font_size_current,
+        set_option: project_panel_font_size_set_option,
+        exact_current: Some(project_panel_font_size_exact),
+    },
+    Feature {
+        id: "title_bar_font_size",
+        title: "Title Bar Font Size",
+        description: "Font size for the project name, worktree and branch in the title bar. The exact size is set on the Appearance settings page.",
+        is_enabled: title_bar_font_size_enabled,
+        set_enabled: title_bar_font_size_set_enabled,
+        options: PANEL_FONT_SIZE_OPTIONS,
+        current: title_bar_font_size_current,
+        set_option: title_bar_font_size_set_option,
+        exact_current: Some(title_bar_font_size_exact),
     },
     Feature {
         id: "fonts_enabled",
@@ -637,6 +846,7 @@ const FEATURES: [Feature; 20] = [
         options: OFF_ON_OPTIONS,
         current: fonts_current,
         set_option: fonts_set_option,
+        exact_current: None,
     },
 ];
 
@@ -720,11 +930,30 @@ pub fn set_option(id: &str, option_id: &str, cx: &mut App) -> bool {
     }
     // Re-selecting the current option is a no-op: no config or settings-file
     // rewrites. This also covers presets Custom, whose current and selected
-    // ids now match exactly.
-    if (feature.current)(cx) == option_id {
+    // ids now match exactly. Rows with an exact-current fn (nearest-preset
+    // panel sizes) no-op only on an exact value match, so selecting the
+    // preset nearest to a non-preset value still writes that preset.
+    let current = (feature.current)(cx);
+    let exact = match feature.exact_current {
+        Some(exact_current) => Some(exact_current(cx)),
+        None => None,
+    };
+    if should_noop(current, exact, option_id) {
         return true;
     }
     (feature.set_option)(option_id, cx)
+}
+
+/// Whether re-selecting `option_id` is a no-op. `exact` is the row's
+/// exact-match current option wrapped twice: `None` = the row has no exact
+/// fn (fall back to `current`), `Some(None)` = exact fn ran but the value
+/// is not exactly any preset, `Some(Some(id))` = exact preset `id`.
+fn should_noop(current: &str, exact: Option<Option<&'static str>>, option_id: &str) -> bool {
+    match exact {
+        Some(Some(exact_id)) => exact_id == option_id,
+        Some(None) => false,
+        None => current == option_id,
+    }
 }
 
 #[cfg(test)]
@@ -738,6 +967,7 @@ mod tests {
         assert_eq!(
             ids,
             [
+                "app_zoom_enabled",
                 "chat_checkpoints_enabled",
                 "chat_content_width",
                 "chat_copilotignore_enabled",
@@ -757,6 +987,8 @@ mod tests {
                 "markdown_source_button_side",
                 "new_thread_split_button_enabled",
                 "permissions_presets_enabled",
+                "project_panel_font_size",
+                "title_bar_font_size",
                 "vscode_extensions_enabled",
             ]
         );
@@ -820,7 +1052,10 @@ mod tests {
         assert!(feature("file_nesting_enabled").is_some());
         assert!(feature("chat_content_width").is_some());
         assert!(feature("markdown_preview_width").is_some());
-        assert_eq!(FEATURES.len(), 20);
+        assert!(feature("app_zoom_enabled").is_some());
+        assert!(feature("project_panel_font_size").is_some());
+        assert!(feature("title_bar_font_size").is_some());
+        assert_eq!(FEATURES.len(), 23);
         assert!(feature("Permission Presets").is_none());
         assert!(feature("").is_none());
     }
@@ -899,6 +1134,32 @@ mod tests {
             option_ids(feature("markdown_preview_width").expect("feature")),
             [("limited", "Limited"), ("full", "Full width")]
         );
+        for id in ["project_panel_font_size", "title_bar_font_size"] {
+            assert_eq!(
+                option_ids(feature(id).expect("feature")),
+                [
+                    ("small12", "Small (12)"),
+                    ("default14", "Default (14)"),
+                    ("large16", "Large (16)"),
+                    ("xl18", "Extra large (18)"),
+                ],
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_nearest_panel_font_size_option() {
+        assert_eq!(nearest_panel_font_size_option(12.0), "small12");
+        assert_eq!(nearest_panel_font_size_option(13.0), "small12");
+        assert_eq!(nearest_panel_font_size_option(13.4), "default14");
+        assert_eq!(nearest_panel_font_size_option(14.0), "default14");
+        assert_eq!(nearest_panel_font_size_option(15.0), "default14");
+        assert_eq!(nearest_panel_font_size_option(16.0), "large16");
+        assert_eq!(nearest_panel_font_size_option(17.0), "large16");
+        assert_eq!(nearest_panel_font_size_option(18.0), "xl18");
+        assert_eq!(nearest_panel_font_size_option(30.0), "xl18");
+        assert_eq!(nearest_panel_font_size_option(6.0), "small12");
     }
 
     #[test]
@@ -912,6 +1173,25 @@ mod tests {
         assert_eq!(markdown_preview_width_option(Some(false)), "full");
         assert_eq!(markdown_preview_width_option(Some(true)), "limited");
         assert_eq!(markdown_preview_width_option(None), "limited");
+    }
+
+    #[test]
+    fn test_should_noop_guard() {
+        // Rows without an exact fn: nearest/current decides.
+        assert!(should_noop("on", None, "on"));
+        assert!(!should_noop("on", None, "off"));
+        // Exact fn, exact preset value: only that preset no-ops.
+        assert!(should_noop("default14", Some(Some("default14")), "default14"));
+        assert!(!should_noop("default14", Some(Some("default14")), "large16"));
+        // Exact fn, non-preset value (15 -> nearest default14): selecting
+        // the nearest preset must still write, not no-op.
+        assert!(!should_noop("default14", Some(None), "default14"));
+        assert!(!should_noop("default14", Some(None), "large16"));
+        // Exact preset lookup itself.
+        assert_eq!(panel_font_size_exact_option(14.0), Some("default14"));
+        assert_eq!(panel_font_size_exact_option(14.005), Some("default14"));
+        assert_eq!(panel_font_size_exact_option(15.0), None);
+        assert_eq!(panel_font_size_exact_option(18.0), Some("xl18"));
     }
 
     #[test]
@@ -929,6 +1209,7 @@ mod tests {
             "chat_checkpoints_enabled",
             "file_nesting_enabled",
             "fonts_enabled",
+            "app_zoom_enabled",
         ] {
             let feature = feature(id).expect("binary feature");
             assert_eq!(
@@ -954,6 +1235,7 @@ mod tests {
                 "markdown_source_button_side" => "left",
                 "chat_content_width" => "centered",
                 "markdown_preview_width" => "limited",
+                "project_panel_font_size" | "title_bar_font_size" => "small12",
                 _ => "off",
             };
             assert_eq!(feature.options[0].id, expected_first, "{}", feature.id);

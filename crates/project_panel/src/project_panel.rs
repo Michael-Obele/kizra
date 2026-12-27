@@ -727,6 +727,17 @@ enum RemovalKind {
     Delete,
 }
 
+// Entry labels use the default label size (0.875rem); the panel setting is
+// a rem base like `ui_font_size`, so scale that baseline by
+// panel/ui to keep the unset case pixel-identical.
+fn project_panel_entry_label_size(cx: &App) -> LabelSize {
+    let theme_settings = ThemeSettings::get_global(cx);
+    LabelSize::Custom(gpui::rems(
+        0.875 * theme_settings.project_panel_font_size(cx).as_f32()
+            / theme_settings.ui_font_size(cx).as_f32(),
+    ))
+}
+
 impl ProjectPanel {
     fn new(
         workspace: &mut Workspace,
@@ -6965,6 +6976,7 @@ impl ProjectPanel {
 
                                 None => this.child(
                                     Label::new(file_name)
+                                        .size(project_panel_entry_label_size(cx))
                                         .single_line()
                                         .color(filename_text_color)
                                         .when(
@@ -7147,6 +7159,7 @@ impl ProjectPanel {
                         .debug_selector(|| format!("project_panel_path_component_{component}"))
                         .child(
                             Label::new(component)
+                                .size(project_panel_entry_label_size(cx))
                                 .single_line()
                                 .color(filename_text_color)
                                 .when(bold_folder_labels && !is_file, |this| {
