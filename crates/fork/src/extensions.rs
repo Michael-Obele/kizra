@@ -1093,6 +1093,11 @@ pub fn uninstall(id: &str, cx: &mut App) -> std::result::Result<usize, String> {
         ));
     }
     let total = matched.len();
+    // Best-effort: ask live persistent hosts to deactivate this extension
+    // before its files go away. The request is spawned detached (the JS
+    // module is already loaded, so removal proceeding in parallel is
+    // safe); `invalidate_catalog` below reconciles host snapshots after.
+    crate::bridge::deactivate_extension_now(&target, cx);
     let mut removed = 0usize;
     let mut failures: Vec<String> = Vec::new();
     for dir in &matched {

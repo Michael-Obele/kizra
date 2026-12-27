@@ -86,12 +86,14 @@ pub(crate) struct VsCodeExtension {
     pub(crate) version: Option<String>,
     pub(crate) dir: PathBuf,
     pub(crate) commands: Vec<VsCodeCommand>,
+    pub(crate) activation_events: Vec<String>,
+    pub(crate) configuration_defaults: Vec<(String, Value)>,
 }
 
 #[derive(Clone)]
-struct VsCodeCommand {
-    id: String,
-    title: String,
+pub(crate) struct VsCodeCommand {
+    pub(crate) id: String,
+    pub(crate) title: String,
     id_lower: String,
     title_lower: String,
 }
@@ -136,11 +138,11 @@ struct HostEdit {
 /// a mismatch means the buffer moved under the one-shot host and its
 /// offsets no longer describe the current text.
 #[derive(Clone)]
-struct ActiveCapture {
-    project_path: ProjectPath,
-    file_name: String,
-    version: BufferVersion,
-    json: String,
+pub(crate) struct ActiveCapture {
+    pub(crate) project_path: ProjectPath,
+    pub(crate) file_name: String,
+    pub(crate) version: BufferVersion,
+    pub(crate) json: String,
 }
 
 #[derive(Deserialize)]
@@ -169,6 +171,7 @@ struct RawPackageJson {
     publisher: Option<String>,
     display_name: Option<String>,
     version: Option<String>,
+    activation_events: Option<Vec<serde_json::Value>>,
     contributes: Option<Value>,
 }
 
@@ -192,6 +195,7 @@ fn resolve_extension_source(stored: Option<&str>, legacy_enabled: bool) -> &'sta
 }
 
 pub fn init(cx: &mut App) {
+    crate::bridge::init(cx);
     cx.set_global(VsCodeExtensionsEnabled(resolve_extension_source(
         config::get_string(SOURCE_KEY, cx).as_deref(),
         config::load_bool(ENABLED_KEY),
@@ -258,6 +262,9 @@ pub fn set_extension_source(source: &str, cx: &mut App) -> bool {
         return false;
     }
     cx.global_mut::<VsCodeExtensionsEnabled>().0 = source;
+    if source == "off" {
+        crate::bridge::shutdown_all(cx);
+    }
     cx.refresh_windows();
     true
 }
@@ -394,9 +401,7 @@ fn discover_extensions_from(roots: &[PathBuf]) -> Vec<VsCodeExtension> {
                 .map(str::trim)
                 .filter(|publisher| !publisher.is_empty())
             {
-                Some(publisher) if publisher.chars().count() <= MAX_NAME_CHARS => {
-                    Some(publisher)
-                }
+                Some(publisher) if publisher.chars().count() <= MAX_NAME_CHARS => Some(publisher),
                 Some(_) => continue,
                 None => None,
             };
@@ -421,12 +426,20 @@ fn discover_extensions_from(roots: &[PathBuf]) -> Vec<VsCodeExtension> {
             );
             let nls = load_nls(&dir);
             let commands = parse_commands(raw.contributes.as_ref(), &nls);
+            let activation_events = raw
+                .activation_events
+                .as_deref()
+                .map(parse_activation_events)
+                .unwrap_or_default();
+            let configuration_defaults = parse_configuration_defaults(raw.contributes.as_ref());
             let extension = VsCodeExtension {
                 id: id.clone(),
                 display_name,
                 version: raw.version,
                 dir,
                 commands,
+                activation_events,
+                configuration_defaults,
             };
             let replace = match by_id.get(&id) {
                 Some(existing) => {
@@ -503,6 +516,49 @@ fn parse_commands(
     parsed
 }
 
+fn parse_activation_events(raw_events: &[Value]) -> Vec<String> {
+    let mut events = Vec::new();
+    for event in raw_events {
+        if let Some(event) = event.as_str() {
+            let event = event.trim();
+            if !event.is_empty() && event.chars().count() <= MAX_COMMAND_ID_CHARS {
+                events.push(event.to_string());
+            }
+        }
+        if events.len() >= MAX_COMMANDS_PER_EXTENSION {
+            break;
+        }
+    }
+    events
+}
+
+/// Extracts `(full key, default)` pairs from `contributes.configuration`
+/// (one object or an array of objects), in manifest order.
+fn parse_configuration_defaults(contributes: Option<&Value>) -> Vec<(String, Value)> {
+    let Some(configuration) = contributes.and_then(|value| value.get("configuration")) else {
+        return Vec::new();
+    };
+    let sections: Vec<&Value> = match configuration {
+        Value::Array(sections) => sections.iter().collect(),
+        other => vec![other],
+    };
+    let mut defaults = Vec::new();
+    for section in sections {
+        let Some(properties) = section.get("properties").and_then(Value::as_object) else {
+            continue;
+        };
+        for (key, definition) in properties {
+            if let Some(default) = definition.get("default") {
+                defaults.push((key.clone(), default.clone()));
+            }
+            if defaults.len() >= MAX_COMMANDS_PER_EXTENSION * 4 {
+                return defaults;
+            }
+        }
+    }
+    defaults
+}
+
 fn resolve_command_title(
     title: Option<&str>,
     command_id: &str,
@@ -544,9 +600,13 @@ pub fn invalidate_catalog(cx: &mut App) {
     if cx.try_global::<VsCodeCatalog>().is_some() {
         cx.global_mut::<VsCodeCatalog>().loaded = false;
     }
+    // Single convergence point for enable/disable/install/uninstall: live
+    // persistent hosts reconcile against the refreshed catalog in a
+    // detached task (no-op when no host is running).
+    crate::bridge::notify_extensions_changed(cx);
 }
 
-fn ensure_catalog_loaded(cx: &mut App) {
+pub(crate) fn ensure_catalog_loaded(cx: &mut App) {
     if !cx.global::<VsCodeCatalog>().loaded {
         let mut extensions = discover_extensions();
         let disabled: std::collections::HashSet<String> =
@@ -572,6 +632,15 @@ fn ensure_catalog_loaded(cx: &mut App) {
         catalog.extensions = extensions;
         catalog.loaded = true;
     }
+}
+
+/// Clones the loaded catalog (empty when the global is not installed or
+/// nothing is loaded yet). Callers that need a fresh scan call
+/// `ensure_catalog_loaded` first.
+pub(crate) fn catalog_extensions(cx: &App) -> Vec<VsCodeExtension> {
+    cx.try_global::<VsCodeCatalog>()
+        .map(|catalog| catalog.extensions.clone())
+        .unwrap_or_default()
 }
 
 fn command_interceptor(
@@ -678,7 +747,7 @@ fn run_extension_command(action: RunVsCodeExtensionCommand, cx: &mut App) {
     };
 
     let window = cx.active_window();
-    let (workspace_root, active_capture) = window
+    let (workspace_root, active_capture, workspace_entity) = window
         .and_then(|window| {
             window
                 .update(cx, |_, window, cx| {
@@ -690,7 +759,7 @@ fn run_extension_command(action: RunVsCodeExtensionCommand, cx: &mut App) {
                         .next()
                         .map(|tree| tree.read(cx).abs_path().to_path_buf());
                     let active_capture = capture_active_editor(&workspace, cx);
-                    Some((workspace_root, active_capture))
+                    Some((workspace_root, active_capture, Some(workspace.clone())))
                 })
                 .ok()
                 .flatten()
@@ -699,19 +768,69 @@ fn run_extension_command(action: RunVsCodeExtensionCommand, cx: &mut App) {
 
     let executor = cx.background_executor().clone();
     let extension_dir = action.extension_dir;
+    let extension_id = action.extension_id;
     let command_id = action.command_id;
     let active_editor_json = active_capture.as_ref().map(|capture| capture.json.clone());
-    let task = cx.background_spawn(async move {
-        run_host(
-            extension_dir,
-            command_id,
-            workspace_root,
-            active_editor_json,
-            executor,
-        )
-        .await
-    });
     cx.spawn(async move |cx| {
+        // Persistent host first. Only PreDispatch failures (nothing was
+        // written to the host) may fall back to the one-shot runner below,
+        // which is only spawned now so a bridge success never runs both.
+        // PostDispatch failures surface as an error notification: the
+        // command may already have run in the persistent host.
+        if let Some(workspace_entity) = &workspace_entity {
+            match crate::bridge::execute_command(
+                workspace_entity.clone(),
+                extension_id.clone(),
+                command_id.clone(),
+                serde_json::json!([]),
+                cx,
+            )
+            .await
+            {
+                Ok(value) => {
+                    let result = match value {
+                        Value::String(text) if !text.trim().is_empty() => Some(text),
+                        Value::Null => None,
+                        other => Some(other.to_string()),
+                    };
+                    cx.update(|cx| {
+                        show_outcome(
+                            cx,
+                            window.clone(),
+                            command_title.clone(),
+                            Ok(HostOutcome {
+                                messages: Vec::new(),
+                                result,
+                                frames: Vec::new(),
+                            }),
+                        )
+                    });
+                    return;
+                }
+                Err(crate::bridge::BridgeExecError::PreDispatch(error)) => log::warn!(
+                    "kizra-fork: persistent VS Code extension host unavailable for {command_id}: {error}; falling back to one-shot host"
+                ),
+                Err(crate::bridge::BridgeExecError::PostDispatch(error)) => {
+                    log::warn!(
+                        "kizra-fork: persistent VS Code extension host failed after dispatch for {command_id}: {error}; not falling back"
+                    );
+                    cx.update(|cx| {
+                        show_outcome(cx, window.clone(), command_title.clone(), Err(error))
+                    });
+                    return;
+                }
+            }
+        }
+        let task = cx.background_executor().spawn(async move {
+            run_host(
+                extension_dir,
+                command_id,
+                workspace_root,
+                active_editor_json,
+                executor,
+            )
+            .await
+        });
         let outcome = task.await;
         if let Ok(outcome) = &outcome
             && !outcome.frames.is_empty()
@@ -788,7 +907,7 @@ fn utf16_offset_to_byte_offset(text: &str, utf16_offset: usize) -> Option<usize>
 /// any offset splits a surrogate pair, is out of range, or any ranges
 /// overlap / precede the previous edit. Edits must arrive sorted by
 /// UTF-16 `start`.
-fn apply_edits_to_text(text: &str, edits: &[(usize, usize, String)]) -> Option<String> {
+pub(crate) fn apply_edits_to_text(text: &str, edits: &[(usize, usize, String)]) -> Option<String> {
     let mut byte_edits: Vec<(usize, usize, &str)> = Vec::with_capacity(edits.len());
     for (start, end, replacement) in edits {
         let byte_start = utf16_offset_to_byte_offset(text, *start)?;
@@ -823,7 +942,10 @@ fn apply_edits_to_text(text: &str, edits: &[(usize, usize, String)]) -> Option<S
 /// Selection `character` values are UTF-16 code units, matching VS Code:
 /// editor points are normalized through the text snapshot and converted
 /// with `point_to_point_utf16`.
-fn capture_active_editor(workspace: &Entity<Workspace>, cx: &mut App) -> Option<ActiveCapture> {
+pub(crate) fn capture_active_editor(
+    workspace: &Entity<Workspace>,
+    cx: &mut App,
+) -> Option<ActiveCapture> {
     let editor = workspace.read(cx).active_item(cx)?.act_as::<Editor>(cx)?;
     // `update` (not `read`) so `display_snapshot(&mut App)` can run while the
     // editor borrow is live.
@@ -1082,6 +1204,25 @@ fn signal_host_process_group(pid: u32) -> std::io::Result<()> {
     }
 }
 
+/// SIGKILLs a host process group created with `process_group(0)` when no
+/// `Child` handle is at hand (the persistent bridge owns its child in the
+/// reader task). No-op beyond a warning off Unix.
+pub(crate) fn kill_host_process_group(pid: u32) {
+    #[cfg(unix)]
+    match signal_host_process_group(pid) {
+        Ok(()) => {}
+        Err(error) => {
+            log::warn!(
+                "kizra-fork: failed to kill VS Code extension host process group {pid}: {error}"
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    log::warn!(
+        "kizra-fork: cannot kill VS Code extension host process group {pid} on this platform"
+    );
+}
+
 fn kill_host_process(child: &mut smol::process::Child, pid: u32) {
     #[cfg(unix)]
     match signal_host_process_group(pid) {
@@ -1103,14 +1244,14 @@ fn kill_host_process(child: &mut smol::process::Child, pid: u32) {
     }
 }
 
-struct HostRuntime {
-    path: PathBuf,
-    kind: &'static str,
+pub(crate) struct HostRuntime {
+    pub(crate) path: PathBuf,
+    pub(crate) kind: &'static str,
 }
 
 /// Prefers `bun` (any 1.x) on the sanitized PATH — the host's Bun shim
 /// support makes ESM extensions work there — and falls back to Node >= 22.
-async fn find_host_runtime() -> Result<HostRuntime, String> {
+pub(crate) async fn find_host_runtime() -> Result<HostRuntime, String> {
     if let Some(search_path) = sanitized_path() {
         for directory in std::env::split_paths(&search_path) {
             let candidate = directory.join("bun");
@@ -1354,7 +1495,7 @@ async fn run_host(
     result
 }
 
-fn write_host_script() -> Result<PathBuf, String> {
+pub(crate) fn write_host_script() -> Result<PathBuf, String> {
     let dir = host_script_dir();
     let path = dir.join("host.js");
     let current = {
@@ -1724,9 +1865,12 @@ mod tests {
 
     #[test]
     fn test_parse_host_output_requires_done_and_accepts_log_frames() {
-        let missing_done =
-            parse_host_output(true, "@@KIZRA@@{\"type\":\"message\",\"message\":\"Hi\"}\n", "")
-                .unwrap_err();
+        let missing_done = parse_host_output(
+            true,
+            "@@KIZRA@@{\"type\":\"message\",\"message\":\"Hi\"}\n",
+            "",
+        )
+        .unwrap_err();
         assert!(missing_done.contains("without completing"));
 
         let with_log = parse_host_output(
@@ -1851,6 +1995,61 @@ mod tests {
         assert_eq!(vscode_language_id("C++"), "cpp");
         assert_eq!(vscode_language_id("Dockerfile"), "dockerfile");
         assert_eq!(vscode_language_id("Something Else"), "plaintext");
+    }
+
+    #[test]
+    fn test_parse_activation_events_filters_non_strings() {
+        let events = vec![
+            serde_json::json!("*"),
+            serde_json::json!("onCommand:demo.run"),
+            serde_json::json!(42),
+            serde_json::json!(""),
+            serde_json::json!(" onLanguage:rust "),
+        ];
+        assert_eq!(
+            parse_activation_events(&events),
+            vec!["*", "onCommand:demo.run", "onLanguage:rust"]
+        );
+    }
+
+    #[test]
+    fn test_parse_configuration_defaults_object_and_array() {
+        let object = serde_json::json!({
+            "contributes": {
+                "configuration": {
+                    "properties": {
+                        "demo.width": { "type": "number", "default": 80 },
+                        "demo.label": { "type": "string" },
+                        "demo.enabled": { "type": "boolean", "default": true }
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            parse_configuration_defaults(Some(&object)),
+            vec![
+                ("demo.width".to_string(), serde_json::json!(80)),
+                ("demo.enabled".to_string(), serde_json::json!(true)),
+            ]
+        );
+
+        let array = serde_json::json!({
+            "contributes": {
+                "configuration": [
+                    { "properties": { "a.one": { "default": "x" } } },
+                    { "properties": { "a.two": { "default": 2 } } }
+                ]
+            }
+        });
+        assert_eq!(
+            parse_configuration_defaults(Some(&array)),
+            vec![
+                ("a.one".to_string(), serde_json::json!("x")),
+                ("a.two".to_string(), serde_json::json!(2)),
+            ]
+        );
+        assert!(parse_configuration_defaults(None).is_empty());
+        assert!(parse_configuration_defaults(Some(&serde_json::json!({}))).is_empty());
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! in CI, so an upstream sync cannot quietly grow the fork's patch surface.
 
 pub mod about;
+pub mod bridge;
 pub mod chat_participants;
 pub mod chat_sticky;
 pub mod checkpoints;

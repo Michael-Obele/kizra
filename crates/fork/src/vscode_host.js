@@ -151,6 +151,67 @@ async function assertWorkspacePathCanonical(fsPath) {
   }
 }
 
+async function assertWorkspaceParentCanonical(fsPath) {
+  assertWorkspacePath(fsPath);
+  if (!workspaceRoot) return;
+  let canonicalRoot;
+  try {
+    canonicalRoot = await fs.promises.realpath(workspaceRoot);
+  } catch (err) {
+    return;
+  }
+  // The parent exists for files we are about to create; when it does not,
+  // lexical containment above is all we can check before the fs op fails.
+  let canonicalParent;
+  try {
+    canonicalParent = await fs.promises.realpath(path.dirname(path.resolve(fsPath)));
+  } catch (err) {
+    return;
+  }
+  if (canonicalParent !== canonicalRoot && !canonicalParent.startsWith(canonicalRoot + path.sep)) {
+    throw new Error('Kizra: workspace path is outside the open folder');
+  }
+}
+
+// Fail-closed gate for every mutating fs op: writes require a workspace
+// root, canonicalization failures reject, and a symlink as the final path
+// component is refused (parent realpath checks catch intermediate links).
+async function assertWorkspacePathForWrite(fsPath) {
+  if (!workspaceRoot) {
+    throw new Error('Kizra: workspace writes require an open workspace folder');
+  }
+  assertWorkspacePath(fsPath);
+  let canonicalRoot;
+  try {
+    canonicalRoot = await fs.promises.realpath(workspaceRoot);
+  } catch (err) {
+    throw new Error('Kizra: workspace root cannot be resolved');
+  }
+  try {
+    const info = await fs.promises.lstat(fsPath);
+    if (info.isSymbolicLink()) {
+      throw new Error('Kizra: workspace path is outside the open folder');
+    }
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      // New path: lexical + parent checks below are the containment proof.
+    } else if (err && String(err.message).includes('outside the open folder')) {
+      throw err;
+    } else {
+      throw new Error('Kizra: cannot stat workspace path');
+    }
+  }
+  let canonicalParent;
+  try {
+    canonicalParent = await fs.promises.realpath(path.dirname(path.resolve(fsPath)));
+  } catch (err) {
+    throw new Error('Kizra: workspace parent cannot be resolved');
+  }
+  if (canonicalParent !== canonicalRoot && !canonicalParent.startsWith(canonicalRoot + path.sep)) {
+    throw new Error('Kizra: workspace path is outside the open folder');
+  }
+}
+
 function formatFileSizeError() {
   return new Error('Kizra: file is too large to open');
 }
@@ -498,9 +559,31 @@ if (contributesConfig && typeof contributesConfig === 'object') {
     }
   }
 }
+// Persistent mode: Rust merges every catalog extension's configuration
+// defaults (later extensions win) and passes them here. These win over the
+// single package.json read above (which is `{}` in persistent mode anyway).
+if (process.env.KIZRA_VSCODE_CONFIG_DEFAULTS) {
+  try {
+    const mergedDefaults = JSON.parse(process.env.KIZRA_VSCODE_CONFIG_DEFAULTS);
+    if (mergedDefaults && typeof mergedDefaults === 'object' && !Array.isArray(mergedDefaults)) {
+      for (const [key, value] of Object.entries(mergedDefaults)) configDefaults.set(key, value);
+    }
+  } catch (err) {
+    process.stderr.write('Invalid KIZRA_VSCODE_CONFIG_DEFAULTS: ' + String(err) + '\n');
+  }
+}
 
 const workspaceRoot = process.env.KIZRA_VSCODE_WORKSPACE || '';
 const registeredCommands = new Map();
+
+// Persistent-host state (KIZRA_HOST_MODE=persistent). In one-shot mode these
+// stay mostly empty and the original single-extension flow below is used.
+const isPersistentHost = process.env.KIZRA_HOST_MODE === 'persistent';
+const persistentDocuments = new Map(); // fsPath -> { document, editor }
+const registeredExtensions = new Map(); // lowercased extension id -> record
+const commandOwners = new Map(); // command id -> lowercased extension id
+const commandRegistrationOwners = new Map(); // command id -> { callback, ownerId }
+let registrationOwnerId = null;
 const noopDisposable = () => new Disposable(() => {});
 
 const activeEditorEmitter = new EventEmitter();
@@ -525,15 +608,18 @@ const window = {
   onDidChangeActiveTextEditor: activeEditorEmitter.event,
   onDidChangeVisibleTextEditors: visibleEditorsEmitter.event,
   onDidChangeTextEditorSelection: selectionEmitter.event,
-  showInformationMessage(message) {
+  showInformationMessage(message, ...items) {
+    if (isPersistentHost) return showMessageRpc('info', message, items);
     send({ type: 'message', level: 'info', message: String(message) });
     return Promise.resolve(undefined);
   },
-  showWarningMessage(message) {
+  showWarningMessage(message, ...items) {
+    if (isPersistentHost) return showMessageRpc('warning', message, items);
     send({ type: 'message', level: 'warning', message: String(message) });
     return Promise.resolve(undefined);
   },
-  showErrorMessage(message) {
+  showErrorMessage(message, ...items) {
+    if (isPersistentHost) return showMessageRpc('error', message, items);
     send({ type: 'message', level: 'error', message: String(message) });
     return Promise.resolve(undefined);
   },
@@ -592,20 +678,12 @@ const window = {
   },
 };
 
-const activeEditorEnv = parseActiveEditorEnv();
-if (activeEditorEnv) {
-  const activeDocument = makeTextDocument({
-    uri: Uri.file(activeEditorEnv.fileName),
-    fileName: activeEditorEnv.fileName,
-    languageId: typeof activeEditorEnv.languageId === 'string' && activeEditorEnv.languageId
-      ? activeEditorEnv.languageId
-      : 'plaintext',
-    text: activeEditorEnv.text,
-    version: 1,
-  });
-  const activeSelections = makeSelectionsFromEnv(activeEditorEnv);
-  const activeTextEditor = {
-    document: activeDocument,
+function makeTextEditor(document, selections) {
+  const activeSelections = selections && selections.length > 0
+    ? selections
+    : [new Selection(new Position(0, 0), new Position(0, 0))];
+  return {
+    document,
     selection: activeSelections[0],
     selections: activeSelections,
     options: {},
@@ -613,8 +691,8 @@ if (activeEditorEnv) {
     edit: async (callback) => {
       const ops = [];
       const toOffsets = (range) => {
-        const rangeStart = activeDocument.offsetAt(range.start);
-        const rangeEnd = activeDocument.offsetAt(range.end);
+        const rangeStart = document.offsetAt(range.start);
+        const rangeEnd = document.offsetAt(range.end);
         return {
           start: Math.min(rangeStart, rangeEnd),
           end: Math.max(rangeStart, rangeEnd),
@@ -626,7 +704,7 @@ if (activeEditorEnv) {
           ops.push({ start: offsets.start, end: offsets.end, text: String(text) });
         },
         insert(position, text) {
-          const offset = activeDocument.offsetAt(position);
+          const offset = document.offsetAt(position);
           ops.push({ start: offset, end: offset, text: String(text) });
         },
         delete(range) {
@@ -636,21 +714,65 @@ if (activeEditorEnv) {
       };
       await callback(builder);
       ops.sort((a, b) => (a.start - b.start) || (a.end - b.end));
-      send({ type: 'edits', fileName: activeDocument.fileName, edits: ops });
+      if (isPersistentHost) {
+        // Persistent mode: Rust applies the edit to the currently active
+        // buffer for this file name and replies {applied}. Ranges are
+        // UTF-16 line/character; start/end offsets ride along for the
+        // same apply path the one-shot frames use.
+        const toWirePosition = (offset) => {
+          const position = document.positionAt(offset);
+          return { line: position.line, character: position.character };
+        };
+        const wireEdits = ops.map((op) => ({
+          start: op.start,
+          end: op.end,
+          text: op.text,
+          range: { start: toWirePosition(op.start), end: toWirePosition(op.end) },
+          newText: op.text,
+        }));
+        let applied = false;
+        try {
+          const result = await rpcRequest('workspace/applyEdit', {
+            fileName: document.fileName,
+            edits: wireEdits,
+          });
+          applied = !!result && result.applied !== false;
+        } catch (err) {
+          process.stderr.write('workspace/applyEdit failed: ' + String(err) + '\n');
+          return false;
+        }
+        if (!applied) return false;
+      } else {
+        send({ type: 'edits', fileName: document.fileName, edits: ops });
+      }
       // Apply the ops to the working document (descending, UTF-16
       // slicing) so a subsequent edit() offsets against the new text.
-      let updatedText = activeDocument.getText();
+      let updatedText = document.getText();
       for (let i = ops.length - 1; i >= 0; i--) {
         const op = ops[i];
         updatedText = updatedText.slice(0, op.start) + op.text + updatedText.slice(op.end);
       }
-      activeDocument._setText(updatedText);
+      document._setText(updatedText);
       return true;
     },
     revealRange() {},
     show() {},
     hide() {},
   };
+}
+
+const activeEditorEnv = parseActiveEditorEnv();
+if (activeEditorEnv && !isPersistentHost) {
+  const activeDocument = makeTextDocument({
+    uri: Uri.file(activeEditorEnv.fileName),
+    fileName: activeEditorEnv.fileName,
+    languageId: typeof activeEditorEnv.languageId === 'string' && activeEditorEnv.languageId
+      ? activeEditorEnv.languageId
+      : 'plaintext',
+    text: activeEditorEnv.text,
+    version: 1,
+  });
+  const activeTextEditor = makeTextEditor(activeDocument, makeSelectionsFromEnv(activeEditorEnv));
   window.activeTextEditor = activeTextEditor;
   window.visibleTextEditors = [activeTextEditor];
 }
@@ -682,7 +804,19 @@ const workspace = {
           : configDefaults.get(key);
         return { key: fullKey, defaultValue };
       },
-      update() {
+      update(key, value) {
+        if (isPersistentHost) {
+          // Tranche 1 keeps configuration in this JS cache only; Rust is
+          // not asked to persist it to settings files yet.
+          const fullKey = configurationKey(key);
+          if (value === undefined) configDefaults.delete(fullKey);
+          else configDefaults.set(fullKey, value);
+          configEmitter.fire({
+            affectsConfiguration: (section) =>
+              fullKey === section || fullKey.startsWith(section + '.'),
+          });
+          return Promise.resolve(undefined);
+        }
         send({ type: 'log', message: 'Configuration updates are not supported by the Kizra VS Code host' });
         return Promise.resolve(undefined);
       },
@@ -710,8 +844,42 @@ const workspace = {
       if (info.size > 10 * 1024 * 1024) throw formatFileSizeError();
       return fs.promises.readFile(fsPath);
     },
-    async writeFile() {
-      throw new Error('Kizra: workspace writes need the persistent extension host');
+    async writeFile(uri, content) {
+      if (!isPersistentHost) {
+        throw new Error('Kizra: workspace writes need the persistent extension host');
+      }
+      const fsPath = fsPathOf(uri);
+      await assertWorkspacePathForWrite(fsPath);
+      await fs.promises.writeFile(fsPath, content);
+    },
+    async createDirectory(uri) {
+      if (!isPersistentHost) {
+        throw new Error('Kizra: workspace writes need the persistent extension host');
+      }
+      const fsPath = fsPathOf(uri);
+      await assertWorkspacePathForWrite(fsPath);
+      await fs.promises.mkdir(fsPath, { recursive: true });
+    },
+    async delete(uri, options) {
+      if (!isPersistentHost) {
+        throw new Error('Kizra: workspace writes need the persistent extension host');
+      }
+      const fsPath = fsPathOf(uri);
+      await assertWorkspacePathForWrite(fsPath);
+      await fs.promises.rm(fsPath, {
+        recursive: !!(options && options.recursive),
+        force: false,
+      });
+    },
+    async rename(oldUri, newUri) {
+      if (!isPersistentHost) {
+        throw new Error('Kizra: workspace writes need the persistent extension host');
+      }
+      const oldPath = fsPathOf(oldUri);
+      const newPath = fsPathOf(newUri);
+      await assertWorkspacePathForWrite(oldPath);
+      await assertWorkspacePathForWrite(newPath);
+      await fs.promises.rename(oldPath, newPath);
     },
     async stat(uri) {
       const fsPath = fsPathOf(uri);
@@ -730,6 +898,9 @@ const workspace = {
     const uri = typeof uriOrPath === 'string' ? Uri.file(uriOrPath) : uriOrPath;
     const fsPath = fsPathOf(uri);
     assertWorkspacePath(fsPath);
+    if (isPersistentHost && persistentDocuments.has(fsPath)) {
+      return persistentDocuments.get(fsPath).document;
+    }
     if (activeEditorEnv && fsPath === activeEditorEnv.fileName) {
       return makeTextDocument({
         uri,
@@ -747,13 +918,20 @@ const workspace = {
     const content = await fs.promises.readFile(fsPath, 'utf8');
     // languageId stays 'plaintext': guessing from extension is deliberately
     // out of scope for this one-shot host (see extension-live-test-2).
-    return makeTextDocument({
+    const diskDocument = makeTextDocument({
       uri,
       fileName: fsPath,
       languageId: 'plaintext',
       text: content,
       version: 1,
     });
+    if (isPersistentHost) {
+      persistentDocuments.set(fsPath, {
+        document: diskDocument,
+        editor: makeTextEditor(diskDocument),
+      });
+    }
+    return diskDocument;
   },
 };
 
@@ -818,10 +996,13 @@ const vscode = {
   CancellationTokenSource,
   commands: {
     registerCommand(id, callback) {
-      registeredCommands.set(id, callback);
+      const commandId = String(id);
+      registeredCommands.set(commandId, callback);
+      commandRegistrationOwners.set(commandId, { callback, ownerId: registrationOwnerId });
       return new Disposable(() => {
-        if (registeredCommands.get(id) === callback) {
-          registeredCommands.delete(id);
+        if (registeredCommands.get(commandId) === callback) {
+          registeredCommands.delete(commandId);
+          commandRegistrationOwners.delete(commandId);
         }
       });
     },
@@ -832,6 +1013,9 @@ const vscode = {
         || command.startsWith('workbench.')
         || command.startsWith('_');
       if (builtin) return undefined;
+      if (isPersistentHost) {
+        return executeRegisteredOrOwnedCommand(command, args);
+      }
       const callback = registeredCommands.get(command);
       if (typeof callback !== 'function') {
         throw new Error('Command not found: ' + command);
@@ -839,7 +1023,13 @@ const vscode = {
       return callback(...args);
     },
     getCommands() {
-      return Promise.resolve(Array.from(new Set([...contributedCommandIds, ...registeredCommands.keys()])));
+      const ids = new Set([...contributedCommandIds, ...registeredCommands.keys()]);
+      if (isPersistentHost) {
+        for (const record of registeredExtensions.values()) {
+          for (const commandId of record.commands) ids.add(commandId);
+        }
+      }
+      return Promise.resolve(Array.from(ids));
     },
   },
   window,
@@ -847,11 +1037,20 @@ const vscode = {
   languages,
   extensions: {
     getExtension(id) {
+      if (isPersistentHost) {
+        const record = findExtensionRecord(id);
+        return record ? record.extensionObject : undefined;
+      }
       return extensionId && String(id).toLowerCase() === extensionId
         ? extensionObject
         : undefined;
     },
-    all: [extensionObject],
+    get all() {
+      if (isPersistentHost && registeredExtensions.size > 0) {
+        return Array.from(registeredExtensions.values()).map((record) => record.extensionObject);
+      }
+      return [extensionObject];
+    },
     onDidChange: extensionsChangeEmitter.event,
   },
   env: {
@@ -982,52 +1181,669 @@ function createMemento() {
   };
 }
 
-const context = {
-  subscriptions: [],
-  extensionPath: extDir,
-  extensionUri: Uri.file(extDir),
+function sanitizeStateId(id) {
+  return String(id || 'extension').replace(/[^a-zA-Z0-9._-]/g, '_').replace(/\.\.+/g, '_');
+}
+
+// Persistent mementos backed by <stateDir>/<extension-id>/state.json holding
+// { globalState: {...}, workspaceState: {...} }. Loaded at activation;
+// update() persists atomically (tmp file + rename) and rejects values that
+// are not JSON-serializable, matching VS Code.
+function createPersistentMementos(stateDir, forExtensionId) {
+  const root = stateDir ? path.join(stateDir, sanitizeStateId(forExtensionId)) : null;
+  const filePath = root ? path.join(root, 'state.json') : null;
+  const data = { globalState: {}, workspaceState: {} };
+  if (filePath) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        if (parsed.globalState && typeof parsed.globalState === 'object' && !Array.isArray(parsed.globalState)) {
+          data.globalState = parsed.globalState;
+        }
+        if (parsed.workspaceState && typeof parsed.workspaceState === 'object' && !Array.isArray(parsed.workspaceState)) {
+          data.workspaceState = parsed.workspaceState;
+        }
+      }
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') {
+        process.stderr.write('Failed to read extension state ' + filePath + ': ' + String(err) + '\n');
+      }
+    }
+  }
+  function persist() {
+    if (!filePath) return;
+    fs.mkdirSync(root, { recursive: true });
+    const tmpPath = filePath + '.' + process.pid + '.tmp';
+    fs.writeFileSync(tmpPath, JSON.stringify(data));
+    fs.renameSync(tmpPath, filePath);
+  }
+  function makeMemento(bucket) {
+    return {
+      get(key, defaultValue) {
+        return Object.prototype.hasOwnProperty.call(data[bucket], key)
+          ? data[bucket][key]
+          : defaultValue;
+      },
+      async update(key, value) {
+        if (value === undefined) {
+          delete data[bucket][key];
+        } else {
+          let serialized;
+          try {
+            serialized = JSON.stringify(value);
+          } catch (err) {
+            throw new Error('Kizra: value is not JSON-serializable');
+          }
+          if (serialized === undefined) {
+            throw new Error('Kizra: value is not JSON-serializable');
+          }
+          data[bucket][key] = JSON.parse(serialized);
+        }
+        persist();
+      },
+      keys() {
+        return Object.keys(data[bucket]);
+      },
+      setKeysForSync() {},
+    };
+  }
+  return { globalState: makeMemento('globalState'), workspaceState: makeMemento('workspaceState') };
+}
+
+function makeContextForExtension(forExtensionObject, forExtDir, mementos) {
+  const stateDir = process.env.KIZRA_VSCODE_STATE_DIR || '';
+  const storageRoot = stateDir
+    ? path.join(stateDir, sanitizeStateId(forExtensionObject.id), 'storage')
+    : undefined;
+  const globalStorageRoot = stateDir
+    ? path.join(stateDir, sanitizeStateId(forExtensionObject.id), 'globalStorage')
+    : undefined;
+  return {
+    subscriptions: [],
+    extensionPath: forExtDir,
+    extensionUri: Uri.file(forExtDir),
+    globalState: mementos.globalState,
+    workspaceState: mementos.workspaceState,
+    secrets: {
+      get: async () => {
+        throw new Error('Kizra: secrets need the persistent extension host');
+      },
+      store: async () => {
+        throw new Error('Kizra: secrets need the persistent extension host');
+      },
+      delete: async () => {
+        throw new Error('Kizra: secrets need the persistent extension host');
+      },
+      onDidChange: secretsChangeEmitter.event,
+    },
+    environmentVariableCollection: {
+      replace() {},
+      append() {},
+      prepend() {},
+      get() {},
+      delete() {},
+      clear() {},
+      forEach() {},
+      persistent: false,
+      description: undefined,
+    },
+    extensionMode: ExtensionMode.Production,
+    extension: forExtensionObject,
+    storagePath: storageRoot,
+    storageUri: storageRoot ? Uri.file(storageRoot) : undefined,
+    globalStoragePath: globalStorageRoot,
+    globalStorageUri: globalStorageRoot ? Uri.file(globalStorageRoot) : undefined,
+    logPath: undefined,
+    asAbsolutePath: (relativePath) => path.join(forExtDir, String(relativePath)),
+  };
+}
+
+const context = makeContextForExtension(extensionObject, extDir, {
   globalState: createMemento(),
   workspaceState: createMemento(),
-  secrets: {
-    get: async () => {
-      throw new Error('Kizra: secrets need the persistent extension host');
-    },
-    store: async () => {
-      throw new Error('Kizra: secrets need the persistent extension host');
-    },
-    delete: async () => {
-      throw new Error('Kizra: secrets need the persistent extension host');
-    },
-    onDidChange: secretsChangeEmitter.event,
-  },
-  environmentVariableCollection: {
-    replace() {},
-    append() {},
-    prepend() {},
-    get() {},
-    delete() {},
-    clear() {},
-    forEach() {},
-    persistent: false,
-    description: undefined,
-  },
-  extensionMode: ExtensionMode.Production,
-  extension: undefined,
-  storagePath: undefined,
-  globalStoragePath: undefined,
-  logPath: undefined,
-  asAbsolutePath: (relativePath) => path.join(extDir, String(relativePath)),
-};
+});
 
-function disposeSubscriptions() {
-  for (const item of context.subscriptions) {
+function disposeSubscriptionsFor(targetContext) {
+  for (const item of targetContext.subscriptions) {
     try {
       if (item && typeof item.dispose === 'function') item.dispose();
     } catch (err) {
       process.stderr.write('Subscription dispose error: ' + String(err) + '\n');
     }
   }
-  context.subscriptions.length = 0;
+  targetContext.subscriptions.length = 0;
+}
+
+function disposeSubscriptions() {
+  disposeSubscriptionsFor(context);
+}
+
+// JSON-RPC client side of the persistent host: requests we send to Rust and
+// the pending promises their responses settle.
+let rpcNextId = 1;
+const rpcPending = new Map();
+
+function rpcRequest(method, params) {
+  return new Promise((resolve, reject) => {
+    const id = rpcNextId++;
+    rpcPending.set(id, { resolve, reject });
+    send({ jsonrpc: '2.0', id, method, params });
+  });
+}
+
+function rpcReply(id, result) {
+  send({ jsonrpc: '2.0', id, result: result === undefined ? null : result });
+}
+
+function rpcReplyError(id, code, message) {
+  send({ jsonrpc: '2.0', id, error: { code, message: String(message) } });
+}
+
+function showMessageRpc(level, message, items) {
+  return rpcRequest('window/showMessage', {
+    level,
+    text: String(message),
+    items: (items || []).map((item) =>
+      typeof item === 'string' ? item : String((item && item.title) || item)),
+  }).then(
+    (result) => (typeof result === 'number' ? result : undefined),
+    () => undefined,
+  );
+}
+
+function sanitizeRpcResult(value) {
+  if (value === undefined) return null;
+  try {
+    const serialized = JSON.stringify(value);
+    return serialized === undefined ? null : JSON.parse(serialized);
+  } catch (err) {
+    return null;
+  }
+}
+
+function commandNotRegisteredError(commandId) {
+  const err = new Error('Kizra: command ' + commandId + ' is not registered');
+  err.rpcCode = -32601;
+  return err;
+}
+
+function makeExtensionObject(record) {
+  return {
+    id: record.id,
+    extensionPath: record.dir,
+    extensionUri: Uri.file(record.dir),
+    packageJSON: record.pkg || {},
+    isActive: false,
+    get exports() {
+      return record.exports;
+    },
+    activate: async () => {
+      await activateExtensionById(record.id, '*');
+      return record.exports;
+    },
+  };
+}
+
+function normalizeIdList(value) {
+  if (!Array.isArray(value)) return [];
+  const out = [];
+  for (const entry of value) {
+    if (typeof entry === 'string') out.push(entry);
+    else if (entry && typeof entry.command === 'string') out.push(entry.command);
+    else if (entry && typeof entry.id === 'string') out.push(entry.id);
+  }
+  return out;
+}
+
+function findExtensionRecord(id) {
+  return registeredExtensions.get(String(id).toLowerCase()) || null;
+}
+
+function ensureExtensionRecord(id, dir, commands, activationEvents) {
+  const key = String(id).toLowerCase();
+  let record = registeredExtensions.get(key);
+  if (!record) {
+    record = {
+      id: String(id),
+      dir: dir ? path.resolve(String(dir)) : extDir,
+      commands: commands || [],
+      activationEvents: activationEvents || [],
+      entry: null,
+      pkg: {},
+      exports: undefined,
+      active: false,
+      activating: null,
+      context: null,
+      extensionObject: null,
+    };
+    record.extensionObject = makeExtensionObject(record);
+    registeredExtensions.set(key, record);
+  } else {
+    if (dir) record.dir = path.resolve(String(dir));
+    if (commands && commands.length > 0) record.commands = commands;
+    if (activationEvents && activationEvents.length > 0) record.activationEvents = activationEvents;
+  }
+  for (const commandId of record.commands) commandOwners.set(commandId, key);
+  return record;
+}
+
+// Package configuration defaults are the lowest layer: fill only keys the
+// env-merged catalog defaults (or a config/changed update) have not set.
+function mergePackageConfigDefaults(pkgObject) {
+  const contributesConfig = pkgObject && pkgObject.contributes && pkgObject.contributes.configuration;
+  if (!contributesConfig || typeof contributesConfig !== 'object') return;
+  const sections = Array.isArray(contributesConfig) ? contributesConfig : [contributesConfig];
+  for (const section of sections) {
+    const properties = section && section.properties;
+    if (properties && typeof properties === 'object') {
+      for (const [key, value] of Object.entries(properties)) {
+        if (
+          value
+          && Object.prototype.hasOwnProperty.call(value, 'default')
+          && !configDefaults.has(key)
+        ) {
+          configDefaults.set(key, value.default);
+        }
+      }
+    }
+  }
+}
+
+function sweepCommandsOwnedBy(ownerKey) {
+  for (const [commandId, info] of Array.from(commandRegistrationOwners.entries())) {
+    if (info.ownerId === ownerKey) {
+      if (registeredCommands.get(commandId) === info.callback) {
+        registeredCommands.delete(commandId);
+      }
+      commandRegistrationOwners.delete(commandId);
+    }
+  }
+}
+
+async function activateExtensionById(id, _event) {
+  const record = findExtensionRecord(id);
+  if (!record) throw new Error('Kizra: unknown extension ' + id);
+  if (record.active) return record.exports;
+  if (record.activating) return record.activating;
+  record.activating = (async () => {
+    try {
+      record.pkg = JSON.parse(fs.readFileSync(path.join(record.dir, 'package.json'), 'utf8')) || {};
+    } catch (err) {
+      record.pkg = {};
+    }
+    if (record.extensionObject) record.extensionObject.packageJSON = record.pkg;
+    mergePackageConfigDefaults(record.pkg);
+    const mainRel = typeof record.pkg.main === 'string' && record.pkg.main ? record.pkg.main : './extension.js';
+    const entryPath = path.resolve(record.dir, mainRel);
+    if (entryPath !== record.dir && !entryPath.startsWith(record.dir + path.sep)) {
+      throw new Error('Extension main entry is outside its directory: ' + mainRel);
+    }
+    // Fresh module on (re)activation so deactivate/activate cycles do not
+    // carry stale module-level state from the previous activation.
+    delete require.cache[entryPath];
+    const entry = require(entryPath);
+    record.entry = entry;
+    const mementos = createPersistentMementos(process.env.KIZRA_VSCODE_STATE_DIR || '', record.id);
+    const extensionContext = makeContextForExtension(record.extensionObject, record.dir, mementos);
+    record.context = extensionContext;
+    const activateFn = typeof entry.activate === 'function'
+      ? entry.activate
+      : (typeof entry === 'function' ? entry : null);
+    const previousOwner = registrationOwnerId;
+    registrationOwnerId = record.id.toLowerCase();
+    try {
+      const result = activateFn ? await activateFn.call(entry, extensionContext) : undefined;
+      if (result !== undefined) record.exports = result;
+    } catch (err) {
+      // A failed activation must not leak commands registered before the
+      // throw (they would dispatch into a half-initialized extension).
+      sweepCommandsOwnedBy(record.id.toLowerCase());
+      disposeSubscriptionsFor(extensionContext);
+      record.context = null;
+      record.entry = null;
+      throw err;
+    } finally {
+      registrationOwnerId = previousOwner;
+    }
+    record.active = true;
+    if (record.extensionObject) record.extensionObject.isActive = true;
+    return record.exports;
+  })();
+  try {
+    return await record.activating;
+  } finally {
+    record.activating = null;
+  }
+}
+
+async function deactivateExtensionById(id) {
+  const record = findExtensionRecord(id);
+  if (!record) return;
+  if (record.activating) {
+    try {
+      await record.activating;
+    } catch (err) {
+      // Activation failed; its cleanup already swept commands/subscriptions.
+      return;
+    }
+  }
+  if (!record.active) return;
+  const entry = record.entry;
+  try {
+    if (entry && typeof entry.deactivate === 'function') {
+      await entry.deactivate.call(entry);
+    }
+  } catch (err) {
+    process.stderr.write('Extension deactivate error: ' + String(err) + '\n');
+  }
+  sweepCommandsOwnedBy(record.id.toLowerCase());
+  if (record.context) disposeSubscriptionsFor(record.context);
+  record.context = null;
+  record.entry = null;
+  record.exports = undefined;
+  record.active = false;
+  if (record.extensionObject) record.extensionObject.isActive = false;
+}
+
+async function executeRegisteredOrOwnedCommand(commandId, args) {
+  let callback = registeredCommands.get(commandId);
+  if (typeof callback !== 'function') {
+    const ownerId = commandOwners.get(commandId);
+    if (!ownerId) throw commandNotRegisteredError(commandId);
+    await activateExtensionById(ownerId, 'onCommand:' + commandId);
+    callback = registeredCommands.get(commandId);
+  }
+  if (typeof callback !== 'function') throw commandNotRegisteredError(commandId);
+  return callback(...args);
+}
+
+function uriToFsPath(value) {
+  if (!value) return '';
+  if (typeof value === 'string') {
+    if (value.startsWith('file://')) {
+      try {
+        return decodeURIComponent(new URL(value).pathname);
+      } catch (err) {
+        return value;
+      }
+    }
+    return value;
+  }
+  if (typeof value === 'object') {
+    if (value.fsPath) return String(value.fsPath);
+    if (value.path) return String(value.path);
+  }
+  return String(value);
+}
+
+// Runs synchronously up to the activation fan-out so window.activeTextEditor
+// is set before the next stdin line (e.g. command/execute) is handled, then
+// awaits the onLanguage activations it triggered: with serialized stdin the
+// next line cannot overtake them, and a following command/execute for such
+// an extension sees it active. (Timer-originated internal activations
+// elsewhere remain best-effort.)
+async function handleDidOpen(params) {
+  const fsPath = uriToFsPath(params.uri || params.fileName || params.path);
+  if (!fsPath) return;
+  const text = String(params.text === undefined || params.text === null ? '' : params.text);
+  const languageId = typeof params.languageId === 'string' && params.languageId
+    ? params.languageId
+    : 'plaintext';
+  const toWireSelection = (value) => {
+    const toPosition = (position) => new Position(
+      position && typeof position.line === 'number' ? position.line : 0,
+      position && typeof position.character === 'number' ? position.character : 0,
+    );
+    return new Selection(toPosition(value && value.anchor), toPosition(value && value.active));
+  };
+  let selections;
+  if (Array.isArray(params.selections) && params.selections.length > 0) {
+    selections = params.selections.slice(0, 16).map(toWireSelection);
+  } else if (params.selection && typeof params.selection === 'object') {
+    selections = [toWireSelection(params.selection)];
+  }
+  let entry = persistentDocuments.get(fsPath);
+  if (entry) {
+    entry.document._setText(text);
+    if (typeof params.version === 'number') entry.document.version = params.version;
+    entry.document.languageId = languageId;
+    if (selections) {
+      entry.editor.selection = selections[0];
+      entry.editor.selections = selections;
+    }
+  } else {
+    const document = makeTextDocument({
+      uri: Uri.file(fsPath),
+      fileName: fsPath,
+      languageId,
+      text,
+      version: params.version,
+    });
+    entry = { document, editor: makeTextEditor(document, selections) };
+    persistentDocuments.set(fsPath, entry);
+  }
+  window.activeTextEditor = entry.editor;
+  window.visibleTextEditors = [entry.editor];
+  openDocEmitter.fire(entry.document);
+  activeEditorEmitter.fire(entry.editor);
+  const event = 'onLanguage:' + languageId;
+  const activations = [];
+  for (const record of Array.from(registeredExtensions.values())) {
+    if (record.activationEvents.includes(event) && !record.active) {
+      activations.push(
+        activateExtensionById(record.id, event).catch((err) => {
+          process.stderr.write('onLanguage activation failed for ' + record.id + ': ' + String(err) + '\n');
+        }),
+      );
+    }
+  }
+  await Promise.all(activations);
+}
+
+async function handlePersistentLine(line) {
+  let message;
+  try {
+    message = JSON.parse(line);
+  } catch (err) {
+    process.stderr.write('Ignoring non-JSON stdin line for VS Code host\n');
+    return;
+  }
+  if (!message || typeof message !== 'object') return;
+  // Response to a request this host sent to Rust.
+  if (message.jsonrpc === '2.0' && message.id !== undefined && message.id !== null && !message.method) {
+    const pending = rpcPending.get(message.id);
+    if (pending) {
+      rpcPending.delete(message.id);
+      if (message.error) {
+        pending.reject(new Error(String(message.error.message || 'Kizra: extension host request failed')));
+      } else {
+        pending.resolve(message.result === undefined ? null : message.result);
+      }
+    }
+    return;
+  }
+  const isRequest = message.id !== undefined && message.id !== null;
+  const method = message.method;
+  const params = message.params && typeof message.params === 'object' ? message.params : {};
+  try {
+    switch (method) {
+      case 'extensions/register': {
+        const list = Array.isArray(params.extensions) ? params.extensions : [];
+        for (const entry of list) {
+          if (entry && entry.id) {
+            ensureExtensionRecord(
+              entry.id,
+              entry.dir || entry.extension_dir || entry.extensionDir,
+              normalizeIdList(entry.commands),
+              normalizeIdList(entry.activationEvents || entry.activation_events),
+            );
+          }
+        }
+        break;
+      }
+      case 'extension/activate': {
+        const id = params.id || params.extension_id || params.extensionId;
+        if (!id) {
+          const err = new Error('Kizra: extension/activate requires an extension id');
+          err.rpcCode = -32602;
+          throw err;
+        }
+        ensureExtensionRecord(
+          id,
+          params.extension_dir || params.extensionDir || params.dir,
+          normalizeIdList(params.commands),
+          normalizeIdList(params.activationEvents || params.activation_events),
+        );
+        await activateExtensionById(id, typeof params.event === 'string' ? params.event : '*');
+        if (isRequest) rpcReply(message.id, { ok: true });
+        break;
+      }
+      case 'extension/deactivate': {
+        const id = params.id || params.extension_id || params.extensionId;
+        if (id) await deactivateExtensionById(id);
+        if (isRequest) rpcReply(message.id, { ok: true });
+        break;
+      }
+      case 'command/execute': {
+        const commandId = String(params.id || params.command || params.command_id || params.commandId || '');
+        const args = Array.isArray(params.args) ? params.args : [];
+        const result = await executeRegisteredOrOwnedCommand(commandId, args);
+        if (isRequest) rpcReply(message.id, sanitizeRpcResult(result));
+        break;
+      }
+      case 'config/changed': {
+        const values = params.values && typeof params.values === 'object' && !Array.isArray(params.values)
+          ? params.values
+          : params;
+        for (const [key, value] of Object.entries(values)) {
+          if (value === undefined) configDefaults.delete(key);
+          else configDefaults.set(key, value);
+        }
+        configEmitter.fire({
+          affectsConfiguration: (section) =>
+            Object.keys(values).some((key) => key === section || key.startsWith(section + '.')),
+        });
+        break;
+      }
+      case 'document/didOpen': {
+        await handleDidOpen(params);
+        break;
+      }
+      case 'document/didChange': {
+        const fsPath = uriToFsPath(params.uri || params.fileName || params.path);
+        const entry = persistentDocuments.get(fsPath);
+        if (entry && typeof params.text === 'string') {
+          entry.document._setText(params.text);
+          changeDocEmitter.fire({
+            document: entry.document,
+            contentChanges: [{ text: params.text }],
+          });
+        } else if (fsPath) {
+          await handleDidOpen(params);
+        }
+        break;
+      }
+      case 'document/didSave': {
+        const fsPath = uriToFsPath(params.uri || params.fileName || params.path);
+        const entry = persistentDocuments.get(fsPath);
+        if (entry) saveDocEmitter.fire(entry.document);
+        break;
+      }
+      case 'document/didClose': {
+        const fsPath = uriToFsPath(params.uri || params.fileName || params.path);
+        const entry = persistentDocuments.get(fsPath);
+        if (entry) {
+          persistentDocuments.delete(fsPath);
+          closeDocEmitter.fire(entry.document);
+          if (window.activeTextEditor === entry.editor) {
+            window.activeTextEditor = undefined;
+            window.visibleTextEditors = [];
+          }
+        }
+        break;
+      }
+      default: {
+        if (isRequest) {
+          rpcReplyError(message.id, -32601, 'Kizra: method ' + String(method) + ' is not supported by the extension host');
+        } else {
+          process.stderr.write('Unknown notification for VS Code host: ' + String(method) + '\n');
+        }
+      }
+    }
+  } catch (err) {
+    if (isRequest) {
+      rpcReplyError(
+        message.id,
+        err && err.rpcCode ? err.rpcCode : -32603,
+        String((err && err.message) || err),
+      );
+    } else {
+      process.stderr.write('Persistent host handler error: ' + String((err && err.stack) || err) + '\n');
+    }
+  }
+}
+
+function startPersistentHost() {
+  send({ type: 'ready', jsonrpc: '2.0', method: 'ready', params: {} });
+  const readline = require('readline');
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  // Serialize stdin handling: a later line (e.g. command/execute) must not
+  // run while an earlier activate/deactivate is still in flight.
+  let stdinChain = Promise.resolve();
+  rl.on('line', (line) => {
+    if (!line.trim()) return;
+    // Responses to our own requests settle pending promises immediately;
+    // queueing them behind the in-flight request would deadlock it.
+    let peek = null;
+    try {
+      peek = JSON.parse(line);
+    } catch (err) {
+      peek = null;
+    }
+    const isResponse = peek
+      && peek.jsonrpc === '2.0'
+      && peek.id !== undefined
+      && peek.id !== null
+      && !peek.method;
+    if (isResponse) {
+      handlePersistentLine(line).catch((err) => {
+        process.stderr.write('Persistent host error: ' + String(err) + '\n');
+      });
+      return;
+    }
+    stdinChain = stdinChain
+      .then(() => handlePersistentLine(line))
+      .catch((err) => {
+        process.stderr.write('Persistent host error: ' + String(err) + '\n');
+      });
+  });
+  let shuttingDown = false;
+  rl.on('close', async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const shutdownError = new Error('Kizra: extension host is shutting down');
+    for (const pending of rpcPending.values()) pending.reject(shutdownError);
+    rpcPending.clear();
+    try {
+      await Promise.race([
+        stdinChain,
+        new Promise((resolve) => setTimeout(resolve, 2000)),
+      ]);
+    } catch (err) {
+      process.stderr.write('Persistent host drain error: ' + String(err) + '\n');
+    }
+    for (const record of Array.from(registeredExtensions.values())) {
+      try {
+        await Promise.race([
+          deactivateExtensionById(record.id),
+          new Promise((resolve) => setTimeout(resolve, 5000)),
+        ]);
+      } catch (err) {
+        process.stderr.write('Extension deactivate error: ' + String(err) + '\n');
+      }
+    }
+    finish(0);
+  });
 }
 
 async function main() {
@@ -1088,7 +1904,11 @@ async function main() {
   finish(exitCode);
 }
 
-main().catch((err) => {
-  send({ type: 'error', message: String((err && err.stack) || err) });
-  finish(1);
-});
+if (isPersistentHost) {
+  startPersistentHost();
+} else {
+  main().catch((err) => {
+    send({ type: 'error', message: String((err && err.stack) || err) });
+    finish(1);
+  });
+}
