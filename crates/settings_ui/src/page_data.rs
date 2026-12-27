@@ -1,4 +1,4 @@
-use gpui::{Action as _, App};
+use gpui::{Action as _, App, ReadGlobal as _};
 use itertools::Itertools as _;
 use settings::{
     AudioInputDeviceName, AudioOutputDeviceName, EditPredictionDataCollectionChoice,
@@ -71,7 +71,7 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
         languages_and_tools_page(cx),
         search_and_files_page(),
         window_and_layout_page(),
-        panels_page(),
+        panels_page(cx),
         debugger_page(),
         terminal_page(),
         version_control_page(),
@@ -5547,8 +5547,35 @@ fn window_and_layout_page() -> SettingsPage {
     }
 }
 
-fn panels_page() -> SettingsPage {
-    fn project_panel_section() -> [SettingsPageItem; 31] {
+fn panels_page(cx: &App) -> SettingsPage {
+    fn project_panel_section(cx: &App) -> [SettingsPageItem; 34] {
+        let custom_pattern_count = settings::SettingsStore::global(cx)
+            .merged_settings()
+            .project_panel
+            .as_ref()
+            .and_then(|project_panel| project_panel.file_nesting.as_ref())
+            .and_then(|file_nesting| file_nesting.patterns.as_ref())
+            .map(|patterns| patterns.len());
+        let file_nesting_patterns_description = match custom_pattern_count {
+            Some(count) => format!("Custom patterns: {count} groups in your settings.json."),
+            None => format!(
+                "Currently using the built-in defaults ({} groups, from the AntFu preset). Insert a starter copy to edit your own.",
+                project_panel::project_panel_settings::DEFAULT_FILE_NESTING_PATTERNS.len()
+            ),
+        };
+        let (starter_patterns_description, starter_patterns_button_text) =
+            match custom_pattern_count {
+                Some(count) => (
+                    format!(
+                        "You have {count} custom pattern groups. Removing them falls back to the built-in defaults."
+                    ),
+                    "Remove custom patterns",
+                ),
+                None => (
+                    "Writes the built-in pattern defaults into your settings.json under project_panel.file_nesting.patterns. Nesting keeps working the same until you edit them.".to_string(),
+                    "Insert starter patterns",
+                ),
+            };
         [
             SettingsPageItem::SectionHeader("Project Panel"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -6174,6 +6201,100 @@ fn panels_page() -> SettingsPage {
                     },
                 }),
                 metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::ActionLink(ActionLink {
+                title: "File Nesting Patterns".into(),
+                description: Some(file_nesting_patterns_description.into()),
+                button_text: "Edit in settings.json".into(),
+                on_click: Arc::new(|_settings_window, _window, cx| {
+                    let Some(existing_window) = cx
+                        .windows()
+                        .into_iter()
+                        .find_map(|window| window.downcast::<crate::SettingsWindow>())
+                    else {
+                        return;
+                    };
+                    existing_window
+                        .update(cx, |settings_window, window, cx| {
+                            settings_window.open_current_settings_file(window, cx);
+                        })
+                        .ok();
+                }),
+                files: USER,
+            }),
+            SettingsPageItem::ActionLink(ActionLink {
+                title: "Starter Patterns".into(),
+                description: Some(starter_patterns_description.into()),
+                button_text: starter_patterns_button_text.into(),
+                on_click: Arc::new(move |_settings_window, _window, cx| {
+                    let has_custom_patterns = custom_pattern_count.is_some();
+                    let completion = settings::SettingsStore::global(cx)
+                        .update_settings_file_with_completion(
+                            <dyn fs::Fs>::global(cx),
+                            move |content, _| {
+                                let file_nesting = content
+                                    .project_panel
+                                    .get_or_insert_default()
+                                    .file_nesting
+                                    .get_or_insert_default();
+                                file_nesting.patterns = if has_custom_patterns {
+                                    None
+                                } else {
+                                    Some(
+                                        project_panel::project_panel_settings::default_file_nesting_patterns()
+                                            .into_iter()
+                                            .collect(),
+                                    )
+                                };
+                            },
+                        );
+                    cx.spawn(async move |cx| {
+                        match completion.await {
+                            Ok(Ok(())) => {
+                                cx.update(|cx| {
+                                    let Some(existing_window) = cx
+                                        .windows()
+                                        .into_iter()
+                                        .find_map(|window| {
+                                            window.downcast::<crate::SettingsWindow>()
+                                        })
+                                    else {
+                                        return;
+                                    };
+                                    existing_window
+                                        .update(cx, |settings_window, window, cx| {
+                                            settings_window.rebuild_pages(window, cx);
+                                        })
+                                        .ok();
+                                });
+                            }
+                            Ok(Err(error)) => {
+                                log::error!(
+                                    "Failed to update file nesting patterns in settings.json: {error:#}"
+                                );
+                            }
+                            Err(_) => {
+                                log::error!(
+                                    "File nesting patterns settings update was canceled"
+                                );
+                            }
+                        }
+                    })
+                    .detach();
+                }),
+                files: USER,
+            }),
+            SettingsPageItem::ActionLink(ActionLink {
+                title: "Pattern Presets".into(),
+                description: Some(
+                    "Browse the AntFu file-nesting preset this feature's defaults come from, on GitHub."
+                        .into(),
+                ),
+                button_text: "Open on GitHub".into(),
+                on_click: Arc::new(|_settings_window, _window, cx| {
+                    cx.open_url("https://github.com/antfu/vscode-file-nesting-config");
+                }),
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
@@ -7278,7 +7399,7 @@ fn panels_page() -> SettingsPage {
     SettingsPage {
         title: "Panels",
         items: concat_sections![
-            project_panel_section(),
+            project_panel_section(cx),
             terminal_panel_section(),
             outline_panel_section(),
             git_panel_section(),
