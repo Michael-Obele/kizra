@@ -8709,7 +8709,7 @@ fn creates_nesting_cycle(
 }
 
 fn nesting_name_rel_path(name: &str) -> Option<RelPathBuf> {
-    let mut path = RelPathBuf::default();
+    let mut path = RelPathBuf::new();
     path.push_component(name).ok()?;
     Some(path)
 }
@@ -9099,7 +9099,7 @@ mod file_nesting_tests {
     }
 
     fn test_entry(id: usize, path: &str, kind: EntryKind) -> GitEntry {
-        let mut rel_path = RelPathBuf::default();
+        let mut rel_path = RelPathBuf::new();
         for component in path.split('/') {
             rel_path.push_component(component).unwrap();
         }

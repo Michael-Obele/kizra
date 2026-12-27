@@ -51,11 +51,27 @@ pub struct FileNestingSettings {
     pub patterns: Arc<Vec<CompiledFileNestingPattern>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct CompiledFileNestingPattern {
     pub parent_pattern: String,
+    #[serde(skip, default = "empty_parent_matcher")]
     pub parent_matcher: PathMatcher,
     pub child_patterns: Vec<String>,
+}
+
+fn empty_parent_matcher() -> PathMatcher {
+    PathMatcher::new_lenient(Vec::<&str>::new(), PathStyle::Unix, |_| {})
+}
+
+impl<'de> Deserialize<'de> for FileNestingSettings {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let content =
+            settings::ProjectPanelFileNestingSettingsContent::deserialize(deserializer)?;
+        Ok(Self::from_content(Some(content)))
+    }
 }
 
 impl FileNestingSettings {
