@@ -452,7 +452,7 @@ pub async fn import_font_file(source: &Path, cx: &App) -> anyhow::Result<Importe
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);
-        let mut temporary_path;
+        let mut temporary_path = PathBuf::new();
         // Exclusive create (never follows a pre-planted symlink), private
         // on Unix; retry with a counter suffix on AlreadyExists.
         let mut write_result: std::io::Result<()> = Err(std::io::Error::new(

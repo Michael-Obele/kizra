@@ -1,6 +1,6 @@
 //! Registry of Kizra additions shown in the Settings window.
 
-use gpui::App;
+use gpui::{App, ReadGlobal as _};
 
 use crate::{
     chat_participants, chat_sticky, checkpoints, copilotignore, custom_agents, extensions, fonts,

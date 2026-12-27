@@ -24,10 +24,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use gpui::{App, AsyncApp, Entity, Global, Subscription, WeakEntity};
+use gpui::{App, AppContext as _, AsyncApp, Entity, Global, Subscription, WeakEntity};
 use serde_json::{Map as JsonMap, Value};
 use settings::SettingsStore;
-use smol::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+use smol::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use smol::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use workspace::Workspace;
 use workspace::notifications::{NotificationId, simple_message_notification::MessageNotification};
@@ -632,6 +632,7 @@ impl BridgeHandle {
                 Notified,
                 TimedOut,
             }
+            let timer_executor = executor.clone();
             let outcome = smol::future::or(
                 async move {
                     if let Err(error) = receiver.recv().await {
@@ -640,7 +641,7 @@ impl BridgeHandle {
                     Race::Notified
                 },
                 async move {
-                    executor.timer(timeout).await;
+                    timer_executor.timer(timeout).await;
                     Race::TimedOut
                 },
             )
@@ -1862,11 +1863,12 @@ fn process_host_line(handle: &Arc<BridgeHandle>, line: &str, cx: &mut AsyncApp) 
                 }
                 other => {
                     let request_handle = handle.clone();
+                    let other_method = other.to_string();
                     cx.spawn(async move |cx| {
                         let error = RpcError {
                             code: -32601,
                             message: format!(
-                                "Kizra: method {other} is not supported by the extension host"
+                                "Kizra: method {other_method} is not supported by the extension host"
                             ),
                         };
                         if let Err(write_error) = request_handle

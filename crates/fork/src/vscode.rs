@@ -975,6 +975,13 @@ pub(crate) fn capture_active_editor(
             None => "plaintext",
         };
         let text_snapshot = &language_snapshot.text;
+        // Extract the owned project path while `cx` is still only
+        // immutably borrowed (via `buffer`/`file`); `display_snapshot`
+        // below needs it mutably.
+        let project_path = ProjectPath {
+            worktree_id: file.worktree_id(cx),
+            path: file.path().clone(),
+        };
         let display_snapshot = editor_ref.display_snapshot(cx);
         let mut selections_json = Vec::new();
         let mut first_selection_json = None;
@@ -1000,10 +1007,6 @@ pub(crate) fn capture_active_editor(
             selections_json.push(selection_json);
         }
         let first_selection_json = first_selection_json?;
-        let project_path = ProjectPath {
-            worktree_id: file.worktree_id(cx),
-            path: file.path().clone(),
-        };
         Some(ActiveCapture {
             project_path,
             file_name: file_name.to_string_lossy().into_owned(),

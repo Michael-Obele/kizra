@@ -15,7 +15,7 @@
 //! hand-set `ui_font_size` that coincides with the zoomed value.
 
 use gpui::{App, Global, px};
-use settings::SettingsStore;
+use settings::{Settings as _, SettingsStore};
 use theme_settings::{ThemeSettings, adjust_ui_font_size, clamp_font_size, reset_ui_font_size};
 
 use crate::config;
