@@ -26,13 +26,19 @@ const KNOWN_TOGGLE_KEYS: [&str; 15] = [
     "chat_checkpoints_enabled",
 ];
 
-/// String mode keys mirrored by legacy boolean toggles.
+/// String mode keys (some mirrored by legacy boolean toggles).
 ///
 /// Corrupt-config repair drops these (except a key being written in the same
 /// merge) so string features fail closed on repair exactly like booleans:
 /// a preserved valid string would otherwise outrank the repaired-off bool
-/// at the next init and silently resurrect the feature.
-const STRING_MODE_KEYS: [&str; 2] = ["markdown_in_tab_mode", "vscode_extension_source"];
+/// at the next init and silently resurrect the feature. Keys without a bool
+/// mirror (`markdown_source_button_side`) instead fail closed to their
+/// getter's default (`"right"`) when dropped.
+const STRING_MODE_KEYS: [&str; 3] = [
+    "markdown_in_tab_mode",
+    "vscode_extension_source",
+    "markdown_source_button_side",
+];
 
 /// String-list keys (JSON arrays of strings) in the fork config.
 ///
@@ -796,14 +802,15 @@ mod tests {
 
     #[test]
     fn test_repair_drops_string_mode_keys_except_the_written_one() {
-        let corrupt = r#"{"permissions_presets_enabled": "no", "markdown_in_tab_mode": "side", "vscode_extension_source": "openvsx"}"#;
-        // Bool repair: both string modes fail closed.
+        let corrupt = r#"{"permissions_presets_enabled": "no", "markdown_in_tab_mode": "side", "vscode_extension_source": "openvsx", "markdown_source_button_side": "left"}"#;
+        // Bool repair: all string modes fail closed.
         let (contents, repaired) =
             merge_bool_or_repair(corrupt, "chat_sticky_scroll_enabled", true)
                 .expect("repair produces JSON");
         assert!(repaired);
         assert_eq!(parse_string(&contents, "markdown_in_tab_mode"), None);
         assert_eq!(parse_string(&contents, "vscode_extension_source"), None);
+        assert_eq!(parse_string(&contents, "markdown_source_button_side"), None);
         // Paired repair writing one string key keeps only that key.
         let (contents, repaired) = merge_string_and_bool_or_repair(
             corrupt,
@@ -819,6 +826,7 @@ mod tests {
             Some("local")
         );
         assert_eq!(parse_string(&contents, "markdown_in_tab_mode"), None);
+        assert_eq!(parse_string(&contents, "markdown_source_button_side"), None);
         assert!(parse_bool(&contents, "vscode_extensions_enabled"));
         assert!(!parse_bool(&contents, "chat_sticky_scroll_enabled"));
     }

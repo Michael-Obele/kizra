@@ -23,6 +23,7 @@ gpui::actions!(
 const PARITY_ENABLED_KEY: &str = "markdown_preview_parity_enabled";
 const IN_TAB_ENABLED_KEY: &str = "markdown_in_tab_preview_enabled";
 const IN_TAB_MODE_KEY: &str = "markdown_in_tab_mode";
+const SOURCE_BUTTON_SIDE_KEY: &str = "markdown_source_button_side";
 
 struct MarkdownPreviewParityEnabled(bool);
 
@@ -31,6 +32,10 @@ impl Global for MarkdownPreviewParityEnabled {}
 struct MarkdownInTabPreviewEnabled(&'static str);
 
 impl Global for MarkdownInTabPreviewEnabled {}
+
+struct MarkdownSourceButtonSide(&'static str);
+
+impl Global for MarkdownSourceButtonSide {}
 
 /// Resolves the in-tab preview mode from the stored string and legacy bool.
 ///
@@ -52,6 +57,19 @@ fn resolve_in_tab_mode(stored: Option<&str>, legacy_enabled: bool) -> &'static s
     }
 }
 
+/// Resolves the reopen-as-source button side from the stored string.
+///
+/// Only `"left"` moves the button; anything else (absent, wrong-typed, or
+/// unknown) keeps the default right side, so corrupt repair fails closed
+/// to the visible default.
+fn resolve_source_button_side(stored: Option<&str>) -> &'static str {
+    match stored {
+        Some("left") => "left",
+        Some("right") => "right",
+        _ => "right",
+    }
+}
+
 pub fn init(cx: &mut App) {
     cx.set_global(MarkdownPreviewParityEnabled(config::load_bool(
         PARITY_ENABLED_KEY,
@@ -59,6 +77,9 @@ pub fn init(cx: &mut App) {
     cx.set_global(MarkdownInTabPreviewEnabled(resolve_in_tab_mode(
         config::get_string(IN_TAB_MODE_KEY, cx).as_deref(),
         config::load_bool(IN_TAB_ENABLED_KEY),
+    )));
+    cx.set_global(MarkdownSourceButtonSide(resolve_source_button_side(
+        config::get_string(SOURCE_BUTTON_SIDE_KEY, cx).as_deref(),
     )));
     cx.on_action(|_: &EnableKizraMarkdownPreviewStyle, cx| {
         set_enabled(true, cx);
@@ -134,6 +155,33 @@ pub fn in_tab_enabled(cx: &App) -> bool {
     in_tab_mode(cx) != "off"
 }
 
+/// The side (`"left"` or `"right"`) the in-tab preview's reopen-as-source
+/// button sits on. The editor-pane preview (Eye) button always stays right.
+pub fn source_button_side(cx: &App) -> &'static str {
+    cx.try_global::<MarkdownSourceButtonSide>()
+        .map_or("right", |side| side.0)
+}
+
+/// Sets the reopen-as-source button side (`"left"` or `"right"`).
+pub fn set_source_button_side(side: &str, cx: &mut App) -> bool {
+    let side = match side {
+        "left" => "left",
+        "right" => "right",
+        other => {
+            log::warn!("kizra-fork: unknown markdown source button side: {other}");
+            return false;
+        }
+    };
+    if !config::set_string(SOURCE_BUTTON_SIDE_KEY, side, cx) {
+        log::warn!("kizra-fork: failed to persist {}", SOURCE_BUTTON_SIDE_KEY);
+        config::notify_save_error(cx);
+        return false;
+    }
+    cx.global_mut::<MarkdownSourceButtonSide>().0 = side;
+    cx.refresh_windows();
+    true
+}
+
 pub fn apply_style(mut style: MarkdownStyle, cx: &App) -> MarkdownStyle {
     if enabled(cx) {
         apply_vscode_preview_defaults(&mut style);
@@ -205,6 +253,15 @@ mod tests {
         assert_eq!(resolve_in_tab_mode(None, true), "replace");
         assert_eq!(resolve_in_tab_mode(None, false), "off");
         assert_eq!(IN_TAB_MODE_KEY, "markdown_in_tab_mode");
+    }
+
+    #[test]
+    fn test_resolve_source_button_side_defaults_to_right() {
+        assert_eq!(resolve_source_button_side(Some("left")), "left");
+        assert_eq!(resolve_source_button_side(Some("right")), "right");
+        assert_eq!(resolve_source_button_side(Some("bogus")), "right");
+        assert_eq!(resolve_source_button_side(None), "right");
+        assert_eq!(SOURCE_BUTTON_SIDE_KEY, "markdown_source_button_side");
     }
 
     #[test]

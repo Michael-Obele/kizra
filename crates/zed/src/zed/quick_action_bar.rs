@@ -39,6 +39,7 @@ pub struct QuickActionBar {
     _ai_settings_subscription: Subscription,
     _in_tab_poll_task: Task<()>,
     in_tab_enabled: bool,
+    source_button_on_right: bool,
     active_item: Option<Box<dyn ItemHandle>>,
     buffer_search_bar: Entity<BufferSearchBar>,
     show: bool,
@@ -72,6 +73,8 @@ impl QuickActionBar {
             _ai_settings_subscription: ai_settings_subscription,
             _in_tab_poll_task: Task::ready(()),
             in_tab_enabled: kizra_fork::markdown_preview::in_tab_enabled(cx),
+            source_button_on_right: kizra_fork::markdown_preview::source_button_side(cx)
+                == "right",
             active_item: None,
             buffer_search_bar,
             show: true,
@@ -91,7 +94,7 @@ impl QuickActionBar {
                 cx.background_executor().timer(IN_TAB_POLL_INTERVAL).await;
                 if this
                     .update(cx, |this, cx| {
-                        if this.sync_in_tab_enabled(cx) {
+                        if this.sync_fork_button_state(cx) {
                             cx.emit(ToolbarItemEvent::ChangeLocation(
                                 this.get_toolbar_item_location(cx),
                             ));
@@ -106,10 +109,14 @@ impl QuickActionBar {
         this
     }
 
-    fn sync_in_tab_enabled(&mut self, cx: &App) -> bool {
+    fn sync_fork_button_state(&mut self, cx: &App) -> bool {
         let current_in_tab_enabled = kizra_fork::markdown_preview::in_tab_enabled(cx);
-        let changed = current_in_tab_enabled != self.in_tab_enabled;
+        let current_source_button_on_right =
+            kizra_fork::markdown_preview::source_button_side(cx) == "right";
+        let changed = current_in_tab_enabled != self.in_tab_enabled
+            || current_source_button_on_right != self.source_button_on_right;
         self.in_tab_enabled = current_in_tab_enabled;
+        self.source_button_on_right = current_source_button_on_right;
         changed
     }
 
@@ -130,9 +137,18 @@ impl QuickActionBar {
     }
 
     fn get_toolbar_item_location(&self, cx: &App) -> ToolbarItemLocation {
-        if self.show
-            && (self.active_editor().is_some() || self.is_markdown_preview_with_source_toggle(cx))
-        {
+        if !self.show {
+            return ToolbarItemLocation::Hidden;
+        }
+        // The in-tab preview's reopen-as-source button follows the fork
+        // side setting; the editor-pane Eye button always stays right.
+        if self.is_markdown_preview_with_source_toggle(cx) {
+            if self.source_button_on_right {
+                ToolbarItemLocation::PrimaryRight
+            } else {
+                ToolbarItemLocation::PrimaryLeft
+            }
+        } else if self.active_editor().is_some() {
             ToolbarItemLocation::PrimaryRight
         } else {
             ToolbarItemLocation::Hidden
@@ -142,7 +158,7 @@ impl QuickActionBar {
 
 impl Render for QuickActionBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.sync_in_tab_enabled(cx) {
+        if self.sync_fork_button_state(cx) {
             cx.defer_in(window, |this, _window, cx| {
                 cx.emit(ToolbarItemEvent::ChangeLocation(
                     this.get_toolbar_item_location(cx),
@@ -832,7 +848,7 @@ impl ToolbarItemView for QuickActionBar {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> ToolbarItemLocation {
-        self.in_tab_enabled = kizra_fork::markdown_preview::in_tab_enabled(cx);
+        self.sync_fork_button_state(cx);
         self.active_item = active_pane_item.map(ItemHandle::boxed_clone);
         if let Some(active_item) = active_pane_item {
             self._inlay_hints_enabled_subscription.take();

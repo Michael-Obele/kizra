@@ -130,6 +130,19 @@ const MARKDOWN_IN_TAB_OPTIONS: &[SettingsOption] = &[
     },
 ];
 
+const MARKDOWN_SOURCE_BUTTON_SIDE_OPTIONS: &[SettingsOption] = &[
+    SettingsOption {
+        id: "left",
+        label: "Left",
+        disabled: false,
+    },
+    SettingsOption {
+        id: "right",
+        label: "Right",
+        disabled: false,
+    },
+];
+
 const VSCODE_EXTENSION_OPTIONS: &[SettingsOption] = &[
     SettingsOption {
         id: "off",
@@ -255,7 +268,18 @@ fn markdown_css_set_option(option_id: &str, cx: &mut App) -> bool {
     }
 }
 
-const FEATURES: [Feature; 15] = [
+// The bool arms only satisfy `Feature`; they map to the default right side
+// (enabled) and the left side (disabled). The segmented options are the
+// real control.
+fn markdown_source_button_side_enabled(cx: &App) -> bool {
+    markdown_preview::source_button_side(cx) == "right"
+}
+
+fn markdown_source_button_side_set_enabled(enabled: bool, cx: &mut App) -> bool {
+    markdown_preview::set_source_button_side(if enabled { "right" } else { "left" }, cx)
+}
+
+const FEATURES: [Feature; 16] = [
     Feature {
         id: "permissions_presets_enabled",
         title: "Permission Presets",
@@ -295,6 +319,16 @@ const FEATURES: [Feature; 15] = [
         options: MARKDOWN_IN_TAB_OPTIONS,
         current: markdown_preview::in_tab_mode,
         set_option: markdown_preview::set_in_tab_mode,
+    },
+    Feature {
+        id: "markdown_source_button_side",
+        title: "Markdown Source Button Side",
+        description: "Which side of the pane toolbar the reopen-as-source button sits on in a markdown preview.",
+        is_enabled: markdown_source_button_side_enabled,
+        set_enabled: markdown_source_button_side_set_enabled,
+        options: MARKDOWN_SOURCE_BUTTON_SIDE_OPTIONS,
+        current: markdown_preview::source_button_side,
+        set_option: markdown_preview::set_source_button_side,
     },
     Feature {
         id: "vscode_extensions_enabled",
@@ -518,6 +552,7 @@ mod tests {
                 "markdown_custom_css_enabled",
                 "markdown_in_tab_preview_enabled",
                 "markdown_preview_parity_enabled",
+                "markdown_source_button_side",
                 "new_thread_split_button_enabled",
                 "permissions_presets_enabled",
                 "vscode_extensions_enabled",
@@ -567,6 +602,7 @@ mod tests {
         assert!(feature("markdown_preview_parity_enabled").is_some());
         assert!(feature("markdown_custom_css_enabled").is_some());
         assert!(feature("markdown_in_tab_preview_enabled").is_some());
+        assert!(feature("markdown_source_button_side").is_some());
         assert!(feature("vscode_extensions_enabled").is_some());
         assert!(feature("new_thread_split_button_enabled").is_some());
         assert!(feature("chat_sticky_scroll_enabled").is_some());
@@ -578,7 +614,7 @@ mod tests {
         assert!(feature("chat_custom_agents_enabled").is_some());
         assert!(feature("chat_participants_enabled").is_some());
         assert!(feature("chat_checkpoints_enabled").is_some());
-        assert_eq!(FEATURES.len(), 15);
+        assert_eq!(FEATURES.len(), 16);
         assert!(feature("Permission Presets").is_none());
         assert!(feature("").is_none());
     }
@@ -638,6 +674,10 @@ mod tests {
             ]
         );
         assert_eq!(
+            option_ids(feature("markdown_source_button_side").expect("feature")),
+            [("left", "Left"), ("right", "Right")]
+        );
+        assert_eq!(
             option_ids(feature("vscode_extensions_enabled").expect("feature")),
             [
                 ("off", "Off"),
@@ -679,11 +719,13 @@ mod tests {
             ids.sort_unstable();
             ids.dedup();
             assert_eq!(ids.len(), total, "{}", feature.id);
-            assert!(
-                feature.options[0].id == "off",
-                "{} should offer off first",
-                feature.id
-            );
+            // The source-button-side row has no off state; Left leads.
+            let expected_first = if feature.id == "markdown_source_button_side" {
+                "left"
+            } else {
+                "off"
+            };
+            assert_eq!(feature.options[0].id, expected_first, "{}", feature.id);
         }
     }
 }
