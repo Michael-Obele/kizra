@@ -38,7 +38,10 @@ use project::{
     git_store::{GitStoreEvent, RepositoryEvent, git_traversal::ChildEntriesGitIter},
     project_settings::GoToDiagnosticSeverityFilter,
 };
-use project_panel_settings::ProjectPanelSettings;
+use project_panel_settings::{
+    CompiledFileNestingPattern, ProjectPanelSettings, nesting_parent_capture,
+    substitute_nesting_tokens,
+};
 use rayon::slice::ParallelSliceMut;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -68,7 +71,7 @@ use util::{
     ResultExt, TryFutureExt,
     markdown::MarkdownInlineCode,
     maybe,
-    paths::{PathExt, PathStyle, compare_paths},
+    paths::{PathExt, PathMatcher, PathStyle, compare_paths},
     rel_path::{RelPath, RelPathBuf},
 };
 use workspace::{
@@ -114,6 +117,13 @@ struct State {
     temporarily_unfolded_pending_state: Option<TemporaryUnfoldedPendingState>,
     unfolded_dir_ids: HashSet<ProjectEntryId>,
     expanded_dir_ids: HashMap<WorktreeId, Vec<ProjectEntryId>>,
+    /// Nesting parents the user collapsed; nests are expanded by default.
+    collapsed_nesting_ids: HashSet<ProjectEntryId>,
+    /// Child entry id -> nesting parent entry id, for entries currently
+    /// regrouped under a parent by file nesting.
+    nesting_children: HashMap<ProjectEntryId, ProjectEntryId>,
+    /// Entries that currently have nested children.
+    nesting_parents: HashSet<ProjectEntryId>,
 }
 
 impl State {
@@ -135,6 +145,9 @@ impl State {
             temporarily_unfolded_pending_state: None,
             unfolded_dir_ids: old.unfolded_dir_ids.clone(),
             expanded_dir_ids: old.expanded_dir_ids.clone(),
+            collapsed_nesting_ids: old.collapsed_nesting_ids.clone(),
+            nesting_children: Default::default(),
+            nesting_parents: Default::default(),
         }
     }
 }
@@ -321,6 +334,7 @@ struct EntryDetails {
     is_private: bool,
     worktree_id: WorktreeId,
     canonical_path: Option<Arc<Path>>,
+    is_nesting_parent: bool,
 }
 
 /// The glyph a row's diagnostic mark decorates, and the shape of that mark.
@@ -861,9 +875,9 @@ impl ProjectPanel {
             })
             .detach();
 
-            let mut project_panel_settings = *ProjectPanelSettings::get_global(cx);
+            let mut project_panel_settings = ProjectPanelSettings::get_global(cx).clone();
             cx.observe_global_in::<SettingsStore>(window, move |this, window, cx| {
-                let new_settings = *ProjectPanelSettings::get_global(cx);
+                let new_settings = ProjectPanelSettings::get_global(cx).clone();
                 if project_panel_settings != new_settings {
                     if project_panel_settings.hide_gitignore != new_settings.hide_gitignore {
                         this.update_visible_entries(None, false, false, window, cx);
@@ -878,6 +892,9 @@ impl ProjectPanel {
                         this.update_visible_entries(None, false, false, window, cx);
                     }
                     if project_panel_settings.sort_order != new_settings.sort_order {
+                        this.update_visible_entries(None, false, false, window, cx);
+                    }
+                    if project_panel_settings.file_nesting != new_settings.file_nesting {
                         this.update_visible_entries(None, false, false, window, cx);
                     }
                     if project_panel_settings.sticky_scroll && !new_settings.sticky_scroll {
@@ -926,6 +943,9 @@ impl ProjectPanel {
                     ancestors: Default::default(),
                     expanded_dir_ids: Default::default(),
                     unfolded_dir_ids: Default::default(),
+                    collapsed_nesting_ids: Default::default(),
+                    nesting_children: Default::default(),
+                    nesting_parents: Default::default(),
                 },
                 update_visible_entries_task: Default::default(),
                 undo_manager: UndoManager::new(
@@ -1502,6 +1522,13 @@ impl ProjectPanel {
                 cx.notify();
                 return;
             }
+            if self.state.nesting_parents.contains(&entry.id)
+                && self.state.collapsed_nesting_ids.contains(&entry.id)
+            {
+                let entry_id = entry.id;
+                self.toggle_nesting_expanded(entry_id, window, cx);
+                return;
+            }
             if entry.is_dir() {
                 let worktree_id = worktree.id();
                 let entry_id = entry.id;
@@ -1525,6 +1552,8 @@ impl ProjectPanel {
                         cx.notify();
                     }
                 }
+            } else if self.state.nesting_parents.contains(&entry.id) {
+                self.select_next(&SelectNext, window, cx);
             }
         }
     }
@@ -1548,6 +1577,23 @@ impl ProjectPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(parent_id) = self.state.nesting_children.get(&entry.id).copied()
+            && !self.state.collapsed_nesting_ids.contains(&parent_id)
+        {
+            self.selection = Some(SelectedEntry {
+                worktree_id: worktree.read(cx).id(),
+                entry_id: parent_id,
+            });
+            self.toggle_nesting_expanded(parent_id, window, cx);
+            return;
+        }
+        if self.state.nesting_parents.contains(&entry.id)
+            && !self.state.collapsed_nesting_ids.contains(&entry.id)
+        {
+            let entry_id = entry.id;
+            self.toggle_nesting_expanded(entry_id, window, cx);
+            return;
+        }
         let worktree = worktree.read(cx);
         if let Some(folded_ancestors) = self.state.ancestors.get_mut(&entry.id)
             && folded_ancestors.current_ancestor_depth + 1 < folded_ancestors.max_ancestor_depth()
@@ -1770,6 +1816,26 @@ impl ProjectPanel {
                 self.state.unfolded_dir_ids.insert(child.id);
             }
         }
+    }
+
+    fn toggle_nesting_expanded(
+        &mut self,
+        entry_id: ProjectEntryId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.state.collapsed_nesting_ids.remove(&entry_id) {
+            self.state.collapsed_nesting_ids.insert(entry_id);
+        }
+        let worktree_id = self.project.read(cx).worktree_id_for_entry(entry_id, cx);
+        self.update_visible_entries(
+            worktree_id.map(|worktree_id| (worktree_id, entry_id)),
+            false,
+            false,
+            window,
+            cx,
+        );
+        cx.notify();
     }
 
     fn toggle_expanded(
@@ -4661,6 +4727,8 @@ impl ProjectPanel {
             .collect();
         let hide_root = settings.hide_root && visible_worktrees.len() == 1;
         let hide_hidden = settings.hide_hidden;
+        let file_nesting = settings.file_nesting.clone();
+        let collapsed_nesting_ids = new_state.collapsed_nesting_ids.clone();
 
         let visible_entries_task = cx.spawn_in(window, async move |this, cx| {
             let new_state = cx
@@ -4890,6 +4958,23 @@ impl ProjectPanel {
                             sort_mode,
                             sort_order,
                         );
+                        if file_nesting.enabled && !file_nesting.patterns.is_empty() {
+                            let expanded_dir_ids = new_state
+                                .expanded_dir_ids
+                                .get(&worktree_id)
+                                .cloned()
+                                .unwrap_or_default();
+                            let (nested_entries, nesting_children, nesting_parents) =
+                                apply_file_nesting(
+                                    visible_worktree_entries,
+                                    &file_nesting.patterns,
+                                    &collapsed_nesting_ids,
+                                    &expanded_dir_ids,
+                                );
+                            visible_worktree_entries = nested_entries;
+                            new_state.nesting_children.extend(nesting_children);
+                            new_state.nesting_parents.extend(nesting_parents);
+                        }
                         new_state.visible_entries.push(VisibleEntriesForWorktree {
                             worktree_id,
                             entries: visible_worktree_entries,
@@ -5028,7 +5113,16 @@ impl ProjectPanel {
                 .expanded_dir_ids
                 .get(&worktree_id)
                 .is_some_and(|entries| entries.binary_search(&entry.id).is_ok());
-            let (chevron, icon) = Self::entry_icons(entry, is_expanded, cx);
+            let is_nesting_parent = self.state.nesting_parents.contains(&entry.id);
+            let nesting_expanded =
+                is_nesting_parent && !self.state.collapsed_nesting_ids.contains(&entry.id);
+            let (chevron, icon) = Self::entry_icons(
+                entry,
+                is_expanded,
+                is_nesting_parent,
+                nesting_expanded,
+                cx,
+            );
             for path in chevron.into_iter().chain(icon) {
                 Icon::from_path(path).preload(cx);
             }
@@ -5041,6 +5135,13 @@ impl ProjectPanel {
         entry_id: ProjectEntryId,
         cx: &mut Context<Self>,
     ) {
+        // A nesting parent is not a path ancestor, so expanding path
+        // ancestors alone would leave a revealed nested child invisible.
+        let mut current_id = Some(entry_id);
+        while let Some(id) = current_id {
+            self.state.collapsed_nesting_ids.remove(&id);
+            current_id = self.state.nesting_children.get(&id).copied();
+        }
         self.project.update(cx, |project, cx| {
             if let Some((worktree, expanded_dir_ids)) = project
                 .worktree_for_id(worktree_id, cx)
@@ -6164,6 +6265,7 @@ impl ProjectPanel {
         let file_name = details.filename.clone();
 
         let chevron = details.chevron.clone();
+        let is_nesting_parent = details.is_nesting_parent;
         let mut icon = details.icon.clone();
         if settings.file_icons && show_editor && details.kind.is_file() {
             let filename = self.filename_editor.read(cx).text(cx);
@@ -6796,6 +6898,26 @@ impl ProjectPanel {
                                     .color(Color::Muted)
                                     .into_any_element(),
                             });
+                        let chevron = chevron.map(|chevron| {
+                            if is_nesting_parent && kind.is_file() {
+                                div()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(
+                                            move |this, _event, window, cx| {
+                                                this.toggle_nesting_expanded(
+                                                    entry_id, window, cx,
+                                                );
+                                                cx.stop_propagation();
+                                            },
+                                        ),
+                                    )
+                                    .child(chevron)
+                                    .into_any_element()
+                            } else {
+                                chevron
+                            }
+                        });
 
                         match (chevron, icon_slot) {
                             (Some(chevron), Some(icon_slot)) => {
@@ -7131,6 +7253,8 @@ impl ProjectPanel {
     fn entry_icons(
         entry: &Entry,
         is_expanded: bool,
+        has_nested_children: bool,
+        nesting_expanded: bool,
         cx: &App,
     ) -> (Option<SharedString>, Option<SharedString>) {
         let settings = ProjectPanelSettings::get_global(cx);
@@ -7141,7 +7265,16 @@ impl ProjectPanel {
                 } else {
                     None
                 };
-                (None, icon)
+                let chevron = if has_nested_children {
+                    Some(SharedString::from(if nesting_expanded {
+                        "icons/file_icons/chevron_down.svg"
+                    } else {
+                        "icons/file_icons/chevron_right.svg"
+                    }))
+                } else {
+                    None
+                };
+                (chevron, icon)
             }
             _ => {
                 let indicator = FileIcons::get_folder_indicators(
@@ -7175,8 +7308,17 @@ impl ProjectPanel {
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let is_expanded = expanded_entry_ids.binary_search(&entry.id).is_ok();
+        let is_nesting_parent = self.state.nesting_parents.contains(&entry.id);
+        let nesting_expanded =
+            is_nesting_parent && !self.state.collapsed_nesting_ids.contains(&entry.id);
 
-        let (chevron, icon) = Self::entry_icons(entry, is_expanded, cx);
+        let (chevron, icon) = Self::entry_icons(
+            entry,
+            is_expanded,
+            is_nesting_parent,
+            nesting_expanded,
+            cx,
+        );
         // Without a folder icon, the chevron is all that tells a folder from a file.
         let hide_chevron =
             folder_indicator.shows_icon() && self.state.empty_dir_ids.contains(&entry.id);
@@ -7185,6 +7327,13 @@ impl ProjectPanel {
         let path_style = self.project.read(cx).path_style(cx);
         let (depth, difference) =
             ProjectPanel::calculate_depth_and_difference(entry, entries_paths);
+        let mut nesting_depth = 0;
+        let mut current_id = entry.id;
+        while let Some(parent_id) = self.state.nesting_children.get(&current_id) {
+            nesting_depth += 1;
+            current_id = *parent_id;
+        }
+        let depth = depth + nesting_depth;
 
         let filename = if difference > 1 {
             entry
@@ -7271,6 +7420,7 @@ impl ProjectPanel {
             is_private: entry.is_private,
             worktree_id,
             canonical_path: entry.canonical_path.clone(),
+            is_nesting_parent,
         }
     }
 
@@ -8453,6 +8603,307 @@ pub fn par_sort_worktree_entries(
     entries.par_sort_by(|lhs, rhs| cmp_worktree_entries(lhs, rhs, &mode, &order));
 }
 
+/// One entry considered by the pure file-nesting computation.
+struct NestingItem<'a> {
+    name: &'a str,
+    /// Unix-style path of the containing directory; siblings share a value.
+    parent_path: Option<&'a str>,
+    eligible: bool,
+}
+
+/// Computes child-index -> parent-index nesting claims over sibling entries.
+///
+/// Patterns are tried in order; an entry is claimed by the first pattern
+/// (in map order) that has a matching parent entry in the same directory.
+/// A parent pattern matches on the file name only. Claims never form a
+/// cycle and an entry never parents itself.
+fn nesting_claims(
+    items: &[NestingItem<'_>],
+    patterns: &[CompiledFileNestingPattern],
+) -> HashMap<usize, usize> {
+    let name_paths: Vec<Option<RelPathBuf>> = items
+        .iter()
+        .map(|item| nesting_name_rel_path(item.name))
+        .collect();
+    // Only entries in the same directory can nest, so group siblings first
+    // and only consider parent candidates within each group.
+    let mut sibling_groups: HashMap<Option<&str>, Vec<usize>> = HashMap::default();
+    for (index, item) in items.iter().enumerate() {
+        if item.eligible {
+            sibling_groups
+                .entry(item.parent_path)
+                .or_default()
+                .push(index);
+        }
+    }
+    let mut claims: HashMap<usize, usize> = HashMap::default();
+    let mut child_matcher_cache: HashMap<String, PathMatcher> = HashMap::default();
+    for sibling_indices in sibling_groups.values() {
+        for &child_index in sibling_indices {
+            if claims.contains_key(&child_index) {
+                continue;
+            }
+            let child_rel_path = match name_paths[child_index].as_ref() {
+                Some(path) => path,
+                None => continue,
+            };
+            'patterns: for pattern in patterns {
+                for &parent_index in sibling_indices {
+                    if parent_index == child_index {
+                        continue;
+                    }
+                    let parent = &items[parent_index];
+                    let Some(parent_rel_path) = name_paths[parent_index].as_ref() else {
+                        continue;
+                    };
+                    if !pattern.parent_matcher.is_match(parent_rel_path.as_rel_path()) {
+                        continue;
+                    }
+                    if creates_nesting_cycle(&claims, child_index, parent_index) {
+                        continue;
+                    }
+                    if nesting_child_matches(
+                        pattern,
+                        parent,
+                        child_rel_path.as_rel_path(),
+                        &mut child_matcher_cache,
+                    ) {
+                        claims.insert(child_index, parent_index);
+                        break 'patterns;
+                    }
+                }
+            }
+        }
+    }
+    claims
+}
+
+fn creates_nesting_cycle(
+    claims: &HashMap<usize, usize>,
+    child_index: usize,
+    parent_index: usize,
+) -> bool {
+    let mut current = parent_index;
+    loop {
+        if current == child_index {
+            return true;
+        }
+        match claims.get(&current) {
+            Some(&parent) => current = parent,
+            None => return false,
+        }
+    }
+}
+
+fn nesting_name_rel_path(name: &str) -> Option<RelPathBuf> {
+    let mut path = RelPathBuf::default();
+    path.push_component(name).ok()?;
+    Some(path)
+}
+
+fn nesting_child_matches(
+    pattern: &CompiledFileNestingPattern,
+    parent: &NestingItem<'_>,
+    child_rel_path: &RelPath,
+    child_matcher_cache: &mut HashMap<String, PathMatcher>,
+) -> bool {
+    let Some(capture) = nesting_parent_capture(&pattern.parent_pattern, parent.name) else {
+        return false;
+    };
+    let (basename, extname) = match parent.name.rfind('.') {
+        Some(dot) if dot > 0 => (&parent.name[..dot], &parent.name[dot + 1..]),
+        _ => (parent.name, ""),
+    };
+    let dirname = parent
+        .parent_path
+        .and_then(|path| path.rsplit('/').next())
+        .unwrap_or("");
+    pattern.child_patterns.iter().any(|child_pattern| {
+        let substituted = substitute_nesting_tokens(
+            child_pattern,
+            &capture,
+            basename,
+            extname,
+            dirname,
+        );
+        let matcher = child_matcher_cache
+            .entry(substituted.clone())
+            .or_insert_with(|| {
+                PathMatcher::new_lenient([substituted.as_str()], PathStyle::Unix, |_| {})
+            });
+        matcher.is_match(child_rel_path)
+    })
+}
+
+/// Regroups sibling `GitEntry`s so claimed children sit directly after
+/// their nesting parent (with their whole subtree blocks). Children of
+/// collapsed parents are dropped. Returns the reordered entries plus the
+/// full child->parent id map and parent id set (including claims whose
+/// children are currently dropped, for reveal to walk).
+fn apply_file_nesting(
+    entries: Vec<GitEntry>,
+    patterns: &[CompiledFileNestingPattern],
+    collapsed_nesting_ids: &HashSet<ProjectEntryId>,
+    expanded_dir_ids: &[ProjectEntryId],
+) -> (
+    Vec<GitEntry>,
+    HashMap<ProjectEntryId, ProjectEntryId>,
+    HashSet<ProjectEntryId>,
+) {
+    let items: Vec<NestingItem<'_>> = entries
+        .iter()
+        .map(|git_entry| {
+            let entry: &Entry = git_entry.as_ref();
+            NestingItem {
+                name: entry.path.file_name().unwrap_or(""),
+                parent_path: entry.path.parent().map(|parent| parent.as_unix_str()),
+                eligible: entry.id != NEW_ENTRY_ID && entry.path.file_name().is_some(),
+            }
+        })
+        .collect();
+    let claims = nesting_claims(&items, patterns);
+    if claims.is_empty() {
+        return (entries, HashMap::default(), HashSet::default());
+    }
+
+    let mut children_by_parent: HashMap<usize, Vec<usize>> = HashMap::default();
+    let mut ordered_claims: Vec<(usize, usize)> = claims.iter().map(|(&c, &p)| (c, p)).collect();
+    ordered_claims.sort_unstable();
+    for (child_index, parent_index) in &ordered_claims {
+        children_by_parent
+            .entry(*parent_index)
+            .or_default()
+            .push(*child_index);
+    }
+
+    let mut emitted = vec![false; entries.len()];
+    let mut order: Vec<usize> = Vec::with_capacity(entries.len());
+    for index in 0..entries.len() {
+        if !claims.contains_key(&index) {
+            emit_nesting_block(
+                index,
+                &entries,
+                &children_by_parent,
+                collapsed_nesting_ids,
+                expanded_dir_ids,
+                &mut emitted,
+                &mut order,
+            );
+        }
+    }
+
+    // Record every claim, not only emitted ones: reveal walks this map to
+    // expand collapsed nesting ancestors, and collapsed children are not
+    // in the visible list anyway.
+    let mut nesting_children: HashMap<ProjectEntryId, ProjectEntryId> = HashMap::default();
+    let mut nesting_parents: HashSet<ProjectEntryId> = HashSet::default();
+    for (child_index, parent_index) in &ordered_claims {
+        let child_entry: &Entry = entries[*child_index].as_ref();
+        let parent_entry: &Entry = entries[*parent_index].as_ref();
+        let child_id = child_entry.id;
+        let parent_id = parent_entry.id;
+        nesting_children.insert(child_id, parent_id);
+        nesting_parents.insert(parent_id);
+    }
+
+    let mut slots: Vec<Option<GitEntry>> = entries.into_iter().map(Some).collect();
+    let nested_entries: Vec<GitEntry> = order.iter().filter_map(|&index| slots[index].take()).collect();
+    (nested_entries, nesting_children, nesting_parents)
+}
+
+fn nesting_subtree_range(entries: &[GitEntry], index: usize) -> Range<usize> {
+    let base: &Entry = entries[index].as_ref();
+    let mut end = index + 1;
+    while end < entries.len() {
+        let candidate: &Entry = entries[end].as_ref();
+        if candidate.path.as_ref() != base.path.as_ref()
+            && candidate.path.starts_with(base.path.as_ref())
+        {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    index + 1..end
+}
+
+fn emit_nesting_block(
+    index: usize,
+    entries: &[GitEntry],
+    children_by_parent: &HashMap<usize, Vec<usize>>,
+    collapsed_nesting_ids: &HashSet<ProjectEntryId>,
+    expanded_dir_ids: &[ProjectEntryId],
+    emitted: &mut [bool],
+    order: &mut Vec<usize>,
+) {
+    if emitted[index] {
+        return;
+    }
+    emitted[index] = true;
+    order.push(index);
+    if let Some(children) = children_by_parent.get(&index) {
+        let parent: &Entry = entries[index].as_ref();
+        let parent_expanded = !collapsed_nesting_ids.contains(&parent.id)
+            && (!parent.kind.is_dir()
+                || expanded_dir_ids.binary_search(&parent.id).is_ok());
+        if !parent_expanded {
+            for &child_index in children {
+                skip_nesting_block(
+                    child_index,
+                    entries,
+                    children_by_parent,
+                    emitted,
+                );
+            }
+        } else {
+            for &child_index in children {
+                emit_nesting_block(
+                    child_index,
+                    entries,
+                    children_by_parent,
+                    collapsed_nesting_ids,
+                    expanded_dir_ids,
+                    emitted,
+                    order,
+                );
+            }
+        }
+    }
+    for descendant in nesting_subtree_range(entries, index) {
+        if !emitted[descendant] {
+            emit_nesting_block(
+                descendant,
+                entries,
+                children_by_parent,
+                collapsed_nesting_ids,
+                expanded_dir_ids,
+                emitted,
+                order,
+            );
+        }
+    }
+}
+
+fn skip_nesting_block(
+    index: usize,
+    entries: &[GitEntry],
+    children_by_parent: &HashMap<usize, Vec<usize>>,
+    emitted: &mut [bool],
+) {
+    if emitted[index] {
+        return;
+    }
+    emitted[index] = true;
+    if let Some(children) = children_by_parent.get(&index) {
+        for &child_index in children {
+            skip_nesting_block(child_index, entries, children_by_parent, emitted);
+        }
+    }
+    for descendant in nesting_subtree_range(entries, index) {
+        skip_nesting_block(descendant, entries, children_by_parent, emitted);
+    }
+}
+
 fn git_status_indicator(git_status: GitSummary) -> Option<(&'static str, Color)> {
     if git_status.conflict > 0 {
         return Some(("!", Color::Conflict));
@@ -8490,3 +8941,257 @@ fn explain_move_error(err: anyhow::Error, names: Option<&(String, String)>) -> a
 #[cfg(test)]
 mod project_panel_tests;
 mod tests;
+
+#[cfg(test)]
+mod file_nesting_tests {
+    use super::*;
+    use crate::project_panel_settings::compile_file_nesting_patterns;
+
+    fn items(siblings: &[(&str, Option<&str>)]) -> Vec<NestingItem<'_>> {
+        siblings
+            .iter()
+            .map(|(name, parent_path)| NestingItem {
+                name,
+                parent_path: *parent_path,
+                eligible: true,
+            })
+            .collect()
+    }
+
+    fn patterns(rules: Vec<(&str, Vec<&str>)>) -> Vec<CompiledFileNestingPattern> {
+        compile_file_nesting_patterns(
+            rules
+                .into_iter()
+                .map(|(parent, children)| {
+                    (
+                        parent.to_string(),
+                        children.iter().map(|child| child.to_string()).collect(),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn test_nesting_claims_exact_parent() {
+        let siblings = items(&[
+            (".env", Some("")),
+            (".env.example", Some("")),
+            (".envrc", Some("")),
+            ("other.txt", Some("")),
+        ]);
+        let claims = nesting_claims(
+            &siblings,
+            &patterns(vec![(".env", vec![".env.*", ".envrc"])]),
+        );
+        assert_eq!(claims.get(&1), Some(&0));
+        assert_eq!(claims.get(&2), Some(&0));
+        assert!(!claims.contains_key(&3));
+        assert!(!claims.contains_key(&0));
+    }
+
+    #[test]
+    fn test_nesting_no_parent_no_nest() {
+        let siblings = items(&[(".env.example", Some("")), ("other.txt", Some(""))]);
+        let claims = nesting_claims(
+            &siblings,
+            &patterns(vec![(".env", vec![".env.*"])]),
+        );
+        assert!(claims.is_empty());
+    }
+
+    #[test]
+    fn test_nesting_glob_parent_with_capture() {
+        let siblings = items(&[
+            ("foo.ts", Some("src")),
+            ("foo.js", Some("src")),
+            ("bar.js", Some("src")),
+            ("foo.ts", Some("other")),
+        ]);
+        let claims = nesting_claims(
+            &siblings,
+            &patterns(vec![("*.ts", vec!["$(capture).js"])]),
+        );
+        // foo.js nests under foo.ts in the same folder only.
+        assert_eq!(claims.get(&1), Some(&0));
+        assert!(!claims.contains_key(&2));
+    }
+
+    #[test]
+    fn test_nesting_first_pattern_in_map_order_wins() {
+        let siblings = items(&[
+            (".env", Some("")),
+            ("special.env", Some("")),
+            ("x.env", Some("")),
+        ]);
+        let claims = nesting_claims(
+            &siblings,
+            &patterns(vec![
+                (".env", vec!["*.env"]),
+                ("special.env", vec!["x.env"]),
+            ]),
+        );
+        // x.env matches both rules; the earlier map entry (.env) claims it.
+        assert_eq!(claims.get(&2), Some(&0));
+        assert_eq!(claims.get(&1), Some(&0));
+    }
+
+    #[test]
+    fn test_nesting_same_dir_grouping() {
+        // Parent exists only in another directory: no claim across dirs,
+        // regardless of name matching.
+        let siblings = items(&[(".env", Some("a")), (".env.example", Some("b"))]);
+        let claims = nesting_claims(
+            &siblings,
+            &patterns(vec![(".env", vec![".env.*"])]),
+        );
+        assert!(claims.is_empty());
+    }
+
+    #[test]
+    fn test_nesting_chain_claims() {
+        let siblings = items(&[
+            ("foo.ts", Some("src")),
+            ("foo.js", Some("src")),
+            ("foo.js.map", Some("src")),
+        ]);
+        let claims = nesting_claims(
+            &siblings,
+            &patterns(vec![
+                ("*.ts", vec!["$(capture).js"]),
+                ("*.js", vec!["$(capture).js.map"]),
+            ]),
+        );
+        assert_eq!(claims.get(&1), Some(&0));
+        assert_eq!(claims.get(&2), Some(&1));
+    }
+
+    #[test]
+    fn test_nesting_repeated_captures_claim_correctly() {
+        // Exercises the per-run child matcher cache across parents.
+        let siblings = items(&[
+            ("a.ts", Some("")),
+            ("b.ts", Some("")),
+            ("a.js", Some("")),
+            ("b.js", Some("")),
+            ("a.js", Some("other")),
+        ]);
+        let claims = nesting_claims(
+            &siblings,
+            &patterns(vec![("*.ts", vec!["$(capture).js"])]),
+        );
+        assert_eq!(claims.get(&2), Some(&0));
+        assert_eq!(claims.get(&3), Some(&1));
+        assert!(!claims.contains_key(&4));
+    }
+
+    fn test_entry(id: usize, path: &str, kind: EntryKind) -> GitEntry {
+        let mut rel_path = RelPathBuf::default();
+        for component in path.split('/') {
+            rel_path.push_component(component).unwrap();
+        }
+        GitEntry {
+            entry: Entry {
+                id: ProjectEntryId::from_usize(id),
+                kind,
+                path: Arc::from(rel_path.as_rel_path()),
+                inode: 0,
+                mtime: None,
+                canonical_path: None,
+                is_ignored: false,
+                is_hidden: false,
+                is_always_included: false,
+                is_external: false,
+                is_private: false,
+                size: 0,
+                char_bag: Default::default(),
+                is_fifo: false,
+            },
+            git_summary: Default::default(),
+        }
+    }
+
+    fn entry_ids(entries: &[GitEntry]) -> Vec<usize> {
+        entries
+            .iter()
+            .map(|entry| entry.id.to_usize())
+            .collect::<Vec<_>>()
+    }
+
+    #[test]
+    fn test_apply_file_nesting_regroups_and_drops_collapsed() {
+        let rules = patterns(vec![(".env", vec![".env.*"])]);
+        let entries = vec![
+            test_entry(1, ".env", EntryKind::File),
+            test_entry(2, ".env.example", EntryKind::File),
+            test_entry(3, "main.rs", EntryKind::File),
+        ];
+        let collapsed: HashSet<ProjectEntryId> = HashSet::default();
+        let (nested, children, parents) =
+            apply_file_nesting(entries.clone(), &rules, &collapsed, &[]);
+        assert_eq!(entry_ids(&nested), vec![1, 2, 3]);
+        assert_eq!(
+            children.get(&ProjectEntryId::from_usize(2)),
+            Some(&ProjectEntryId::from_usize(1))
+        );
+        assert!(parents.contains(&ProjectEntryId::from_usize(1)));
+
+        let collapsed: HashSet<ProjectEntryId> =
+            [ProjectEntryId::from_usize(1)].into_iter().collect();
+        let (nested, children, _) = apply_file_nesting(entries, &rules, &collapsed, &[]);
+        assert_eq!(entry_ids(&nested), vec![1, 3]);
+        // Full claim map is retained even when the child is dropped, so
+        // reveal can still walk to the collapsed parent.
+        assert_eq!(
+            children.get(&ProjectEntryId::from_usize(2)),
+            Some(&ProjectEntryId::from_usize(1))
+        );
+    }
+
+    #[test]
+    fn test_apply_file_nesting_dir_parent_honors_collapsed() {
+        let rules = patterns(vec![("cfg", vec!["cfgfile"])]);
+        let entries = vec![
+            test_entry(1, "cfg", EntryKind::Dir),
+            test_entry(2, "cfgfile", EntryKind::File),
+            test_entry(3, "cfg/inner", EntryKind::File),
+        ];
+        let expanded = [ProjectEntryId::from_usize(1)];
+        let collapsed: HashSet<ProjectEntryId> = HashSet::default();
+        let (nested, _, _) = apply_file_nesting(
+            entries.clone(),
+            &rules,
+            &collapsed,
+            &expanded,
+        );
+        assert_eq!(entry_ids(&nested), vec![1, 2, 3]);
+
+        // Unexpanded dir: claimed sibling dropped, real contents unaffected
+        // (contents are also absent here because the dir is unexpanded in a
+        // real build; emission still keeps the subtree entries given).
+        let (nested, _, _) =
+            apply_file_nesting(entries.clone(), &rules, &collapsed, &[]);
+        assert_eq!(entry_ids(&nested), vec![1, 3]);
+
+        // Expanded dir but collapsed nest: claimed sibling dropped.
+        let collapsed: HashSet<ProjectEntryId> =
+            [ProjectEntryId::from_usize(1)].into_iter().collect();
+        let (nested, _, _) =
+            apply_file_nesting(entries, &rules, &collapsed, &expanded);
+        assert_eq!(entry_ids(&nested), vec![1, 3]);
+    }
+
+    #[test]
+    fn test_nesting_self_match_excluded() {
+        let siblings = items(&[("a.txt", Some("")), ("b.txt", Some(""))]);
+        let claims = nesting_claims(
+            &siblings,
+            &patterns(vec![("*", vec!["a.txt"])]),
+        );
+        // a.txt must not claim itself; b.txt is not the parent of a.txt
+        // because a.txt's own claim attempt finds parent b.txt? No:
+        // "*" matches b.txt as parent, and a.txt matches the child
+        // pattern, so a.txt nests under b.txt. Itself excluded either way.
+        assert_eq!(claims.get(&0), Some(&1));
+    }
+}

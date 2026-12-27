@@ -41,7 +41,7 @@ upstream = "zed-industries/zed"
 "crates/agent_ui/src/thread_metadata_store.rs" = { owner = "ui", max_lines = 2, reason = "Product-name strings renamed to Kizra." }
 "crates/agent_ui/src/thread_worktree_archive.rs" = { owner = "ui", max_lines = 4, reason = "Product-name strings renamed to Kizra." }
 "crates/onboarding/src/basics_page.rs" = { owner = "ui", max_lines = 5, reason = "Product-name strings renamed to Kizra." }
-"crates/settings_ui/src/page_data.rs" = { owner = "ui", max_lines = 20, reason = "Product-name strings renamed to Kizra." }
+"crates/settings_ui/src/page_data.rs" = { owner = "ui", max_lines = 48, reason = "Product-name strings renamed to Kizra; project_panel.file_nesting.enabled toggle in the project panel settings section." }
 "crates/settings_ui/src/pages/edit_prediction_provider_setup.rs" = { owner = "ui", max_lines = 1, reason = "Product-name strings renamed to Kizra." }
 "crates/settings_ui/src/pages/llm_providers_page.rs" = { owner = "ui", max_lines = 1, reason = "Product-name strings renamed to Kizra." }
 "crates/settings_ui/src/pages/sandbox_settings.rs" = { owner = "ui", max_lines = 1, reason = "Product-name strings renamed to Kizra." }
@@ -82,6 +82,9 @@ upstream = "zed-industries/zed"
 "crates/editor/src/items.rs" = { owner = "ui", max_lines = 17, reason = "Markdown editor tab menu: ToggleOpenMarkdownFilesInPreview default toggle entry beside Open Markdown Preview." }
 "crates/markdown_preview/src/markdown_preview_settings.rs" = { owner = "ui", max_lines = 99, reason = "Runtime mapping for the VS Code markdown.preview settings (scroll sync, selection marker, double-click, links, breaks, linkify, front matter)." }
 "crates/settings_content/src/settings_content.rs" = { owner = "ui", max_lines = 60, reason = "MarkdownPreviewSettingsContent fields and FrontMatterMode enum for the VS Code markdown.preview settings." }
+"crates/settings_content/src/workspace.rs" = { owner = "ui", max_lines = 24, reason = "ProjectPanelFileNestingSettingsContent (enabled, ordered patterns map) for project_panel.file_nesting." }
+"crates/project_panel/src/project_panel_settings.rs" = { owner = "ui", max_lines = 400, reason = "File nesting runtime settings: compiled parent/child patterns, antfu default pattern map, and VS Code token substitution (capture/basename/extname/dirname)." }
+"crates/project_panel/src/project_panel.rs" = { owner = "ui", max_lines = 620, reason = "File nesting in the project panel: pure sibling-claim computation and GitEntry regrouping at the visible-entries build site, nesting state (collapsed parents, child->parent map), depth+1 rendering, chevron toggle for file parents, keyboard expand/collapse, and unit tests." }
 "crates/markdown/src/markdown.rs" = { owner = "md", max_lines = 617, reason = "MarkdownOptions breaks/linkify/front-matter threading, parse-generation-tagged last prepainted layout for preview scroll sync, link-open dedupe, missing-image alt-text fallback with decoded/truncated dest display, image max-height bound, markdown math source rendering, footnote definition deferral to document end in reference order, and source-order-independent rendered-text lookups for deferred definitions." }
 "crates/markdown/src/html/html_rendering.rs" = { owner = "md", max_lines = 10, reason = "Missing HTML image alt-text fallback when the image resolver returns no source." }
 "crates/grammars/src/markdown/outline.scm" = { owner = "md", max_lines = 3, reason = "Setext headings in the document outline, mirroring the ATX item contract." }
@@ -99,7 +102,7 @@ upstream = "zed-industries/zed"
 "crates/zed/src/zed.rs" = { owner = "ui", max_lines = 16, reason = "Product-facing Kizra strings; About close button from kizra_fork::about_close_button." }
 "crates/zed/src/zed/app_menus.rs" = { owner = "ui", max_lines = 4, reason = "Product-facing Kizra strings." }
 "crates/zed/src/zed/move_to_applications.rs" = { owner = "ui", max_lines = 6, reason = "Product-facing Kizra strings." }
-"assets/settings/default.json" = { owner = "theme", max_lines = 84, reason = "Default theme and the readability override; markdown_preview scroll-sync and rendering defaults." }
+"assets/settings/default.json" = { owner = "theme", max_lines = 92, reason = "Default theme and the readability override; markdown_preview scroll-sync and rendering defaults; project_panel.file_nesting enabled default." }
 "crates/theme/src/theme.rs" = { owner = "theme", max_lines = 7, reason = "Default theme and the readability override." }
 "crates/zed/resources/flatpak/manifest-template.json" = { owner = "packaging", max_lines = 5, reason = "Packaging paths, app ids and artifact names." }
 "crates/zed/resources/snap/snapcraft.yaml.in" = { owner = "packaging", max_lines = 7, reason = "Packaging paths, app ids and artifact names." }

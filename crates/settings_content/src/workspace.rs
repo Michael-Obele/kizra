@@ -920,6 +920,21 @@ pub struct ProjectPanelSettingsContent {
     ///
     /// Default: false
     pub git_status_indicator: Option<bool>,
+    /// Settings for grouping related files under a parent file in the project panel.
+    pub file_nesting: Option<ProjectPanelFileNestingSettingsContent>,
+}
+
+#[with_fallible_options]
+#[derive(Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug)]
+pub struct ProjectPanelFileNestingSettingsContent {
+    /// Whether to nest related files under a parent file in the project panel.
+    ///
+    /// Default: true
+    pub enabled: Option<bool>,
+    /// Map of parent-name patterns to child-name patterns. When set (even
+    /// partially), this map replaces the built-in defaults entirely.
+    /// Map iteration order is the order keys appear in settings.
+    pub patterns: Option<collections::IndexMap<String, Vec<String>>>,
 }
 
 /// Controls the width of the git diff hunk indicators in the gutter.

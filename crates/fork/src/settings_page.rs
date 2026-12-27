@@ -280,7 +280,47 @@ fn markdown_source_button_side_set_enabled(enabled: bool, cx: &mut App) -> bool 
     markdown_preview::set_source_button_side(if enabled { "right" } else { "left" }, cx)
 }
 
-const FEATURES: [Feature; 17] = [
+// File nesting lives in the general settings surface
+// (`project_panel.file_nesting` in settings.json), not kizra-fork.json;
+// this row mirrors that toggle on the Kizra page.
+fn file_nesting_enabled(cx: &App) -> bool {
+    settings::SettingsStore::global(cx)
+        .merged_settings()
+        .project_panel
+        .as_ref()
+        .and_then(|project_panel| project_panel.file_nesting.as_ref())
+        .and_then(|file_nesting| file_nesting.enabled)
+        .unwrap_or(true)
+}
+
+fn file_nesting_set_enabled(enabled: bool, cx: &mut App) -> bool {
+    settings::SettingsStore::global(cx).update_settings_file(
+        <dyn fs::Fs>::global(cx),
+        move |content, _| {
+            content
+                .project_panel
+                .get_or_insert_default()
+                .file_nesting
+                .get_or_insert_default()
+                .enabled = Some(enabled);
+        },
+    );
+    true
+}
+
+fn file_nesting_current(cx: &App) -> &'static str {
+    if file_nesting_enabled(cx) { "on" } else { "off" }
+}
+
+fn file_nesting_set_option(option_id: &str, cx: &mut App) -> bool {
+    match option_id {
+        "on" => file_nesting_set_enabled(true, cx),
+        "off" => file_nesting_set_enabled(false, cx),
+        _ => false,
+    }
+}
+
+const FEATURES: [Feature; 18] = [
     Feature {
         id: "permissions_presets_enabled",
         title: "Permission Presets",
@@ -442,6 +482,16 @@ const FEATURES: [Feature; 17] = [
         set_option: checkpoints_set_option,
     },
     Feature {
+        id: "file_nesting_enabled",
+        title: "File Nesting",
+        description: "Groups related files under a parent file in the project panel (e.g. .env.example under .env).",
+        is_enabled: file_nesting_enabled,
+        set_enabled: file_nesting_set_enabled,
+        options: OFF_ON_OPTIONS,
+        current: file_nesting_current,
+        set_option: file_nesting_set_option,
+    },
+    Feature {
         id: "fonts_enabled",
         title: "Imported Fonts",
         description: "Import .ttf, .otf and .ttc files on this page; they appear in every font picker. A removed font stays loaded until restart. Imported fonts stay loaded until restart when turned off.",
@@ -560,6 +610,7 @@ mod tests {
                 "chat_slash_prompts_enabled",
                 "chat_sticky_scroll_enabled",
                 "chat_vscode_import_enabled",
+                "file_nesting_enabled",
                 "fonts_enabled",
                 "markdown_custom_css_enabled",
                 "markdown_in_tab_preview_enabled",
@@ -627,7 +678,8 @@ mod tests {
         assert!(feature("chat_participants_enabled").is_some());
         assert!(feature("chat_checkpoints_enabled").is_some());
         assert!(feature("fonts_enabled").is_some());
-        assert_eq!(FEATURES.len(), 17);
+        assert!(feature("file_nesting_enabled").is_some());
+        assert_eq!(FEATURES.len(), 18);
         assert!(feature("Permission Presets").is_none());
         assert!(feature("").is_none());
     }
@@ -713,6 +765,7 @@ mod tests {
             "chat_custom_agents_enabled",
             "chat_participants_enabled",
             "chat_checkpoints_enabled",
+            "file_nesting_enabled",
             "fonts_enabled",
         ] {
             let feature = feature(id).expect("binary feature");

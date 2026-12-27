@@ -1028,6 +1028,11 @@
     "diagnostic_badges": false,
     // Whether to show the git status indicator next to file names in the project panel.
     "git_status_indicator": false,
+    // Settings for grouping related files under a parent file in the project panel.
+    // When "patterns" is set, it replaces the built-in pattern defaults entirely.
+    "file_nesting": {
+      "enabled": true,
+    },
     // Whether to enable drag-and-drop operations in the project panel.
     "drag_and_drop": true,
     // Whether to hide the root entry when only one folder is open in the window;
