@@ -92,6 +92,61 @@ pub struct InstalledExtension {
     pub enabled: bool,
 }
 
+/// One installed extension as a display row on the native Extensions page:
+/// the labels are resolved here so both surfaces render the same text.
+#[derive(Clone, Debug)]
+pub struct InstalledExtensionRow {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    /// `Kizra-managed` for extensions Kizra may disable/uninstall, else
+    /// `Managed by VS Code`.
+    pub badge_label: &'static str,
+    pub managed: bool,
+    pub enabled: bool,
+    /// Enable/Disable button label for managed rows; `None` for rows Kizra
+    /// does not manage (no buttons are offered for those).
+    pub toggle_label: Option<&'static str>,
+}
+
+/// Maps one discovered extension to its native Extensions page row.
+pub fn installed_extension_row(extension: InstalledExtension) -> InstalledExtensionRow {
+    let title = if extension.display_name.trim().is_empty() {
+        extension.id.clone()
+    } else {
+        extension.display_name.clone()
+    };
+    let subtitle = match extension.version.as_deref().map(str::trim) {
+        Some(version) if !version.is_empty() => format!("{} · {version}", extension.id),
+        _ => extension.id.clone(),
+    };
+    InstalledExtensionRow {
+        toggle_label: extension.managed.then_some(if extension.enabled {
+            "Disable"
+        } else {
+            "Enable"
+        }),
+        badge_label: if extension.managed {
+            "Kizra-managed"
+        } else {
+            "Managed by VS Code"
+        },
+        id: extension.id,
+        title,
+        subtitle,
+        managed: extension.managed,
+        enabled: extension.enabled,
+    }
+}
+
+/// Maps every discovered extension to its native Extensions page row.
+pub fn installed_extension_rows(extensions: Vec<InstalledExtension>) -> Vec<InstalledExtensionRow> {
+    extensions
+        .into_iter()
+        .map(installed_extension_row)
+        .collect()
+}
+
 /// The extension gate is the VS Code Extension Host row on the Kizra page;
 /// this module adds per-extension management on top of it.
 pub fn enabled(cx: &App) -> bool {
@@ -1301,6 +1356,48 @@ mod tests {
             assert!(result.is_err(), "duplicate entries must be rejected");
             std::fs::remove_dir_all(&base).expect("cleanup");
         });
+    }
+
+    #[test]
+    fn test_installed_extension_row_labels() {
+        let managed = installed_extension_row(InstalledExtension {
+            id: "pub.demo".to_string(),
+            display_name: String::new(),
+            version: Some("1.2.3".to_string()),
+            dir: PathBuf::new(),
+            managed: true,
+            enabled: false,
+        });
+        // Empty display name falls back to the id; the toggle offers Enable.
+        assert_eq!(managed.title, "pub.demo");
+        assert_eq!(managed.subtitle, "pub.demo · 1.2.3");
+        assert_eq!(managed.badge_label, "Kizra-managed");
+        assert_eq!(managed.toggle_label, Some("Enable"));
+
+        let external = installed_extension_row(InstalledExtension {
+            id: "pub.other".to_string(),
+            display_name: "Other Ext".to_string(),
+            version: None,
+            dir: PathBuf::new(),
+            managed: false,
+            enabled: true,
+        });
+        assert_eq!(external.title, "Other Ext");
+        assert_eq!(external.subtitle, "pub.other");
+        assert_eq!(external.badge_label, "Managed by VS Code");
+        assert_eq!(external.toggle_label, None);
+
+        let rows = installed_extension_rows(vec![InstalledExtension {
+            id: "pub.demo".to_string(),
+            display_name: "Demo Ext".to_string(),
+            version: Some("  ".to_string()),
+            dir: PathBuf::new(),
+            managed: true,
+            enabled: true,
+        }]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].subtitle, "pub.demo");
+        assert_eq!(rows[0].toggle_label, Some("Disable"));
     }
 
     #[test]

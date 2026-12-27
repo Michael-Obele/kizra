@@ -20,6 +20,7 @@ use gpui::{
     UniformListScrollHandle, WeakEntity, Window, actions, point, uniform_list,
 };
 
+use notifications::status_toast::StatusToast;
 use picker::{Picker, PickerDelegate};
 use project::DirectoryLister;
 
@@ -408,6 +409,8 @@ pub struct ExtensionsPage {
     extension_fetch_task: Option<Task<()>>,
     local_search_task: Option<Task<()>>,
     upsells: BTreeSet<Feature>,
+    vscode_extensions: Vec<kizra_fork::extensions::InstalledExtensionRow>,
+    vscode_install_in_progress: bool,
 }
 
 impl ExtensionsPage {
@@ -452,6 +455,18 @@ impl ExtensionsPage {
             });
             cx.subscribe(&query_editor, Self::on_query_change).detach();
 
+            // Reload the VS Code section when settings change underneath the
+            // page. Fork config writes bypass the settings store, so this
+            // only catches settings.json-driven changes; installs made from
+            // the settings page still surface on reopen or after own actions.
+            cx.observe_global::<settings::SettingsStore>(|this, cx| {
+                this.refresh_vscode_extensions(cx);
+            })
+            .detach();
+
+            let vscode_extensions = kizra_fork::extensions::installed_extension_rows(
+                kizra_fork::extensions::installed_extensions(cx),
+            );
             let scroll_handle = UniformListScrollHandle::new();
             let provider_registry = GitHostingProviderRegistry::default_global(cx);
 
@@ -472,6 +487,8 @@ impl ExtensionsPage {
                 _subscriptions: subscriptions,
                 query_editor,
                 upsells: BTreeSet::default(),
+                vscode_extensions,
+                vscode_install_in_progress: false,
             };
             this.update_local_search_results(cx);
             this.fetch_extensions(FetchDebounce::Immediate, None, cx);
@@ -1303,6 +1320,342 @@ impl ExtensionsPage {
             ),
         }))
     }
+
+    fn refresh_vscode_extensions(&mut self, cx: &mut Context<Self>) {
+        self.vscode_extensions = kizra_fork::extensions::installed_extension_rows(
+            kizra_fork::extensions::installed_extensions(cx),
+        );
+        cx.notify();
+    }
+
+    fn show_vscode_status_toast(&self, text: String, is_error: bool, cx: &mut App) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let icon = if is_error {
+            Icon::new(IconName::Close)
+                .size(IconSize::Small)
+                .color(Color::Error)
+        } else {
+            Icon::new(IconName::Check)
+                .size(IconSize::Small)
+                .color(Color::Success)
+        };
+        let status_toast =
+            StatusToast::new(text, cx, |this, _cx| this.icon(icon).dismiss_button(true));
+        workspace
+            .update(cx, |workspace, cx| {
+                workspace.toggle_status_toast(status_toast, cx);
+            })
+            .log_err();
+    }
+
+    // No action targets the VS Code tab of the Extensions settings page, so
+    // this lands on that page with whichever tab it currently shows.
+    fn open_vscode_settings(&self, window: &mut Window, cx: &mut App) {
+        window.dispatch_action(
+            zed_actions::OpenSettingsPage {
+                page: "Extensions".to_string(),
+                target: None,
+            }
+            .boxed_clone(),
+            cx,
+        );
+    }
+
+    fn install_vscode_extension(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.vscode_install_in_progress {
+            return;
+        }
+        self.vscode_install_in_progress = true;
+        let paths_receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Install VS Code Extension".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let path = match paths_receiver.await {
+                Ok(Ok(Some(mut paths))) if !paths.is_empty() => paths.remove(0),
+                // Cancelled (or an empty selection): reset silently.
+                Ok(Ok(_)) => {
+                    this.update(cx, |this, _cx| {
+                        this.vscode_install_in_progress = false;
+                    })
+                    .log_err();
+                    return Ok(());
+                }
+                Ok(Err(error)) => {
+                    log::warn!("kizra-fork: .vsix file picker failed: {error:#}");
+                    let message = format!("Failed to open file picker: {error:#}");
+                    this.update(cx, |this, cx| {
+                        this.vscode_install_in_progress = false;
+                        this.show_vscode_status_toast(message, true, cx);
+                    })
+                    .log_err();
+                    return Ok(());
+                }
+                Err(error) => {
+                    log::warn!("kizra-fork: .vsix file picker receiver dropped: {error}");
+                    let message = format!("Failed to open file picker: {error}");
+                    this.update(cx, |this, cx| {
+                        this.vscode_install_in_progress = false;
+                        this.show_vscode_status_toast(message, true, cx);
+                    })
+                    .log_err();
+                    return Ok(());
+                }
+            };
+            let is_vsix = path.to_string_lossy().to_lowercase().ends_with(".vsix");
+            if !is_vsix {
+                let message = format!("{} is not a .vsix file", path.display());
+                this.update(cx, |this, cx| {
+                    this.vscode_install_in_progress = false;
+                    this.show_vscode_status_toast(message, true, cx);
+                })
+                .log_err();
+                return Ok(());
+            }
+            // `AsyncWindowContext` cannot hand out `&App`, so extract the
+            // source and executor before the install future is awaited.
+            let extracted = this.update(cx, |_, cx| {
+                (
+                    kizra_fork::vscode::extension_source(cx).to_string(),
+                    cx.background_executor().clone(),
+                )
+            });
+            let (source, executor) = match extracted {
+                Ok(extracted) => extracted,
+                Err(error) => {
+                    let message = format!("Failed to install {}: {error}", path.display());
+                    this.update(cx, |this, cx| {
+                        this.vscode_install_in_progress = false;
+                        this.show_vscode_status_toast(message, true, cx);
+                    })
+                    .log_err();
+                    return Ok(());
+                }
+            };
+            let (message, is_error) =
+                match kizra_fork::extensions::install_local_vsix_with(&path, &source, &executor)
+                    .await
+                {
+                    Ok(manifest) => (format!("Installed {}", manifest.id), false),
+                    Err(error) => (
+                        format!("Failed to install {}: {error:#}", path.display()),
+                        true,
+                    ),
+                };
+            this.update(cx, |this, cx| {
+                this.vscode_install_in_progress = false;
+                this.refresh_vscode_extensions(cx);
+                this.show_vscode_status_toast(message, is_error, cx);
+            })
+            .log_err();
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn render_vscode_extensions(&self, cx: &Context<Self>) -> impl IntoElement {
+        let source = kizra_fork::vscode::extension_source(cx);
+        let is_off = source == "off";
+
+        v_flex()
+            .gap_2()
+            .pt_4()
+            .pb_4()
+            .border_b_1()
+            .border_color(cx.theme().colors().border_variant)
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .justify_between()
+                    .child(Headline::new("VS Code Extensions").size(HeadlineSize::Small))
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .when(source == "openvsx", |this| {
+                                this.child(
+                                    Button::new("vscode-browse-openvsx", "Browse Open VSX…")
+                                        .style(ButtonStyle::Outlined)
+                                        .size(ButtonSize::Compact)
+                                        .on_click(cx.listener(|this, _event, window, cx| {
+                                            this.open_vscode_settings(window, cx);
+                                        })),
+                                )
+                            })
+                            .when(!is_off, |this| {
+                                this.child(
+                                    Button::new("vscode-install-vsix", "Install from .vsix…")
+                                        .style(ButtonStyle::Outlined)
+                                        .size(ButtonSize::Compact)
+                                        .disabled(self.vscode_install_in_progress)
+                                        .on_click(cx.listener(
+                                            |this, _event, window, cx| {
+                                                this.install_vscode_extension(window, cx);
+                                            },
+                                        )),
+                                )
+                            }),
+                    ),
+            )
+            .when(is_off, |this| {
+                this.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Label::new(
+                                "VS Code Extension Host is off — enable it in Kizra settings.",
+                            )
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                        )
+                        .child(
+                            Button::new("vscode-open-settings", "Open Settings")
+                                .style(ButtonStyle::Outlined)
+                                .size(ButtonSize::Compact)
+                                .on_click(cx.listener(|this, _event, window, cx| {
+                                    this.open_vscode_settings(window, cx);
+                                })),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .id("vscode-extensions-list")
+                    .max_h(px(320.))
+                    .overflow_y_scroll()
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .when(self.vscode_extensions.is_empty(), |this| {
+                                this.child(
+                                    Label::new("No VS Code extensions installed.")
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted),
+                                )
+                            })
+                            .children(self.vscode_extensions.iter().map(|row| {
+                                let extension_id = row.id.clone();
+                                let enabled = row.enabled;
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .child(Label::new(row.title.clone()))
+                                            .child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        Label::new(row.subtitle.clone())
+                                                            .size(LabelSize::Small)
+                                                            .color(Color::Muted),
+                                                    )
+                                                    .child(
+                                                        Label::new(row.badge_label)
+                                                            .size(LabelSize::Small)
+                                                            .color(if row.managed {
+                                                                Color::Default
+                                                            } else {
+                                                                Color::Muted
+                                                            }),
+                                                    ),
+                                            ),
+                                    )
+                                    .when(row.managed, |this| {
+                                        let toggle_id = extension_id.clone();
+                                        let uninstall_id = extension_id.clone();
+                                        this.child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .when_some(row.toggle_label, |this, label| {
+                                                    this.child(
+                                                        Button::new(
+                                                            SharedString::from(format!(
+                                                                "vscode-toggle-{toggle_id}"
+                                                            )),
+                                                            label,
+                                                        )
+                                                        .style(ButtonStyle::Outlined)
+                                                        .size(ButtonSize::Compact)
+                                                        .on_click(cx.listener(
+                                                            move |this, _event, _window, cx| {
+                                                                let succeeded =
+                                                                    kizra_fork::extensions::set_enabled(
+                                                                        &toggle_id,
+                                                                        !enabled,
+                                                                        cx,
+                                                                    );
+                                                                this.refresh_vscode_extensions(cx);
+                                                                if !succeeded {
+                                                                    this.show_vscode_status_toast(
+                                                                        format!(
+                                                                            "Failed to update {toggle_id}"
+                                                                        ),
+                                                                        true,
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                            },
+                                                        )),
+                                                    )
+                                                })
+                                                .child(
+                                                    Button::new(
+                                                        SharedString::from(format!(
+                                                            "vscode-uninstall-{uninstall_id}"
+                                                        )),
+                                                        "Uninstall",
+                                                    )
+                                                    .style(ButtonStyle::Outlined)
+                                                    .size(ButtonSize::Compact)
+                                                    .on_click(cx.listener(
+                                                        move |this, _event, _window, cx| {
+                                                            match kizra_fork::extensions::uninstall(
+                                                                &uninstall_id,
+                                                                cx,
+                                                            ) {
+                                                                Ok(_) => {
+                                                                    this.refresh_vscode_extensions(
+                                                                        cx,
+                                                                    );
+                                                                    this.show_vscode_status_toast(
+                                                                        format!(
+                                                                            "Uninstalled {uninstall_id}"
+                                                                        ),
+                                                                        false,
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                                Err(error) => {
+                                                                    // Partial removal is reported as an error; reload so
+                                                                    // the row reflects whatever actually changed.
+                                                                    this.refresh_vscode_extensions(cx);
+                                                                    this.show_vscode_status_toast(
+                                                                        format!(
+                                                                            "Failed to uninstall {uninstall_id}: {error}"
+                                                                        ),
+                                                                        true,
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                            }
+                                                        },
+                                                    )),
+                                                ),
+                                        )
+                                    })
+                            })),
+                    ),
+            )
+    }
 }
 
 struct DevExtensionRebuildPickerDelegate {
@@ -1599,7 +1952,13 @@ impl Render for ExtensionsPage {
                     ),
             )
             .child(self.render_feature_upsells(cx))
-            .child(v_flex().px_4().size_full().overflow_y_hidden().map(|this| {
+            .child(
+                v_flex()
+                    .px_4()
+                    .size_full()
+                    .overflow_y_hidden()
+                    .child(div().child(self.render_vscode_extensions(cx)))
+                    .child(v_flex().flex_1().min_h_0().map(|this| {
                 let count = self.displayed_extensions.len();
 
                 if count == 0 {
@@ -1634,7 +1993,7 @@ impl Render for ExtensionsPage {
                     .vertical_scrollbar_for(scroll_handle, window, cx)
                     .into_any_element()
                 }
-            }))
+            })))
     }
 }
 
