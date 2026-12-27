@@ -5433,11 +5433,9 @@ fn show_kizra_error_toast(
         )
         .dismiss_button(true)
     });
-    workspace
-        .update(cx, |workspace, cx| {
-            workspace.toggle_status_toast(status_toast, cx);
-        })
-        .ok();
+    workspace.update(cx, |workspace, cx| {
+        workspace.toggle_status_toast(status_toast, cx);
+    });
 }
 
 /// Rebuilds the Kizra page after an async font import completes, so the
