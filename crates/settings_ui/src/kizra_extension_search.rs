@@ -12,7 +12,7 @@ use gpui::{
 use kizra_fork::extensions::{
     OpenVsxExtension, install_openvsx_extension_with, search_openvsx_with_client,
 };
-use ui::prelude::*;
+use ui::{CommonAnimationExt, prelude::*};
 
 pub struct ExtensionSearchModal {
     editor: Entity<Editor>,
@@ -269,9 +269,22 @@ impl Render for ExtensionSearchModal {
             )
             .when_some(self.status.clone(), |this, status| {
                 this.child(
-                    Label::new(status)
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .when(self.busy, |this| {
+                            this.child(
+                                Icon::new(IconName::LoadCircle)
+                                    .size(IconSize::Small)
+                                    .color(Color::Muted)
+                                    .with_rotate_animation(2),
+                            )
+                        })
+                        .child(
+                            Label::new(status)
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        ),
                 )
             })
             .child(

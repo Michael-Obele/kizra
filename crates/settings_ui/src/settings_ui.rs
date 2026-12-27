@@ -10,11 +10,11 @@ use editor::{Editor, EditorEvent};
 use futures::{StreamExt, channel::mpsc};
 use fuzzy::StringMatchCandidate;
 use gpui::{
-    Action, App, AsyncApp, AvailableSpace, ClipboardItem, DEFAULT_ADDITIONAL_WINDOW_SIZE, Div,
-    Entity, FocusHandle, Focusable, Global, KeyContext, ListState, ReadGlobal as _, Role,
-    ScrollHandle, Stateful, Subscription, Task, TitlebarOptions, UniformListScrollHandle,
-    WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions, actions, container_query, div,
-    list, point, prelude::*, px, uniform_list,
+    Action, Animation, AnimationExt, App, AsyncApp, AvailableSpace, ClipboardItem,
+    DEFAULT_ADDITIONAL_WINDOW_SIZE, Div, Entity, FocusHandle, Focusable, Global, KeyContext,
+    ListState, ReadGlobal as _, Role, ScrollHandle, Stateful, Subscription, Task, TitlebarOptions,
+    UniformListScrollHandle, WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions,
+    actions, container_query, div, ease_out_quint, list, point, prelude::*, px, uniform_list,
 };
 
 use language::Buffer;
@@ -5121,7 +5121,21 @@ impl Render for SettingsWindow {
                                 backdrop_modal.update(cx, |_, cx| cx.emit(gpui::DismissEvent));
                                 cx.stop_propagation();
                             })
-                            .child(modal),
+                            .child(
+                                div()
+                                    .relative()
+                                    .child(modal)
+                                    .with_animation(
+                                        "kizra-extension-search-enter",
+                                        Animation::new(Duration::from_millis(150))
+                                            .with_easing(ease_out_quint()),
+                                        |element, delta| {
+                                            element
+                                                .opacity(delta)
+                                                .top(px((1.0 - delta) * 4.0))
+                                        },
+                                    ),
+                            ),
                     )
                 }),
             window,
@@ -5287,7 +5301,7 @@ fn kizra_settings_page(cx: &App) -> SettingsPage {
                                 "kizra-fork: failed to remove imported font {}: {error}",
                                 font_path.display()
                             );
-                            show_kizra_font_error_toast(
+                            show_kizra_error_toast(
                                 format!("Failed to remove imported font: {error}"),
                                 this.original_window,
                                 cx,
@@ -5367,7 +5381,7 @@ fn import_font_action_link() -> SettingsPageItem {
                             log::warn!("kizra-fork: failed to import font: {error:#}");
                             async_cx
                                 .update(|_, cx| {
-                                    show_kizra_font_error_toast(
+                                    show_kizra_error_toast(
                                         format!("Failed to import font: {error:#}"),
                                         original_window,
                                         cx,
@@ -5379,7 +5393,7 @@ fn import_font_action_link() -> SettingsPageItem {
                             log::warn!("kizra-fork: failed to import font: {error}");
                             async_cx
                                 .update(|_, cx| {
-                                    show_kizra_font_error_toast(
+                                    show_kizra_error_toast(
                                         format!("Failed to import font: {error}"),
                                         original_window,
                                         cx,
@@ -5395,10 +5409,11 @@ fn import_font_action_link() -> SettingsPageItem {
     })
 }
 
-/// Surfaces a font import/remove failure as a status toast on the
-/// original workspace window; without one (settings opened standalone)
-/// the failure stays log-only.
-fn show_kizra_font_error_toast(
+/// Surfaces a Kizra-page failure (font import/remove, extension
+/// install/uninstall) as a status toast on the original workspace
+/// window; without one (settings opened standalone) the failure stays
+/// log-only.
+fn show_kizra_error_toast(
     message: String,
     original_window: Option<WindowHandle<MultiWorkspace>>,
     cx: &mut App,
@@ -5594,6 +5609,13 @@ fn kizra_extensions_page(cx: &App, tab: &str) -> SettingsPage {
                                 log::warn!(
                                     "kizra-fork: failed to uninstall {extension_id}: {error}"
                                 );
+                                show_kizra_error_toast(
+                                    format!(
+                                        "Failed to uninstall {extension_id}: {error}"
+                                    ),
+                                    this.original_window,
+                                    cx,
+                                );
                             }
                         }
                     }),
@@ -5663,7 +5685,8 @@ fn install_vsix_action_link() -> SettingsPageItem {
         description: Some("Install an extension package from disk.".into()),
         button_text: "Install".into(),
         files: USER,
-        on_click: Arc::new(|_this, window, cx| {
+        on_click: Arc::new(|this, window, cx| {
+            let original_window = this.original_window;
             let paths_receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
                 files: true,
                 directories: false,
@@ -5711,11 +5734,35 @@ fn install_vsix_action_link() -> SettingsPageItem {
                                         "kizra-fork: failed to install {}: {error}",
                                         path.display()
                                     );
+                                    async_cx
+                                        .update(|_, cx| {
+                                            show_kizra_error_toast(
+                                                format!(
+                                                    "Failed to install {}: {error}",
+                                                    path.display()
+                                                ),
+                                                original_window,
+                                                cx,
+                                            );
+                                        })
+                                        .log_err();
                                 }
                             }
                         }
                         Err(error) => {
                             log::warn!("kizra-fork: failed to install {}: {error}", path.display());
+                            async_cx
+                                .update(|_, cx| {
+                                    show_kizra_error_toast(
+                                        format!(
+                                            "Failed to install {}: {error}",
+                                            path.display()
+                                        ),
+                                        original_window,
+                                        cx,
+                                    );
+                                })
+                                .log_err();
                         }
                     }
                     async_cx

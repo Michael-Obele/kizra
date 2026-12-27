@@ -320,7 +320,124 @@ fn file_nesting_set_option(option_id: &str, cx: &mut App) -> bool {
     }
 }
 
-const FEATURES: [Feature; 18] = [
+const CHAT_CONTENT_WIDTH_OPTIONS: &[SettingsOption] = &[
+    SettingsOption {
+        id: "centered",
+        label: "Centered",
+        disabled: false,
+    },
+    SettingsOption {
+        id: "full",
+        label: "Full width",
+        disabled: false,
+    },
+];
+
+const MARKDOWN_PREVIEW_WIDTH_OPTIONS: &[SettingsOption] = &[
+    SettingsOption {
+        id: "limited",
+        label: "Limited",
+        disabled: false,
+    },
+    SettingsOption {
+        id: "full",
+        label: "Full width",
+        disabled: false,
+    },
+];
+
+// Chat and markdown-preview widths live on the upstream Agent and Markdown
+// Preview settings pages (`agent.limit_content_width` /
+// `markdown_preview.limit_content_width` in settings.json), not
+// kizra-fork.json; these rows mirror those toggles on the Kizra page.
+// The bool arms map centered/limited to enabled and full width to disabled.
+fn chat_content_width_option(limit_content_width: Option<bool>) -> &'static str {
+    if limit_content_width.unwrap_or(true) {
+        "centered"
+    } else {
+        "full"
+    }
+}
+
+fn chat_content_width_enabled(cx: &App) -> bool {
+    chat_content_width_current(cx) == "centered"
+}
+
+fn chat_content_width_set_enabled(enabled: bool, cx: &mut App) -> bool {
+    settings::SettingsStore::global(cx).update_settings_file(
+        <dyn fs::Fs>::global(cx),
+        move |content, _| {
+            content
+                .agent
+                .get_or_insert_default()
+                .limit_content_width = Some(enabled);
+        },
+    );
+    true
+}
+
+fn chat_content_width_current(cx: &App) -> &'static str {
+    chat_content_width_option(
+        settings::SettingsStore::global(cx)
+            .merged_settings()
+            .agent
+            .as_ref()
+            .and_then(|agent| agent.limit_content_width),
+    )
+}
+
+fn chat_content_width_set_option(option_id: &str, cx: &mut App) -> bool {
+    match option_id {
+        "centered" => chat_content_width_set_enabled(true, cx),
+        "full" => chat_content_width_set_enabled(false, cx),
+        _ => false,
+    }
+}
+
+fn markdown_preview_width_option(limit_content_width: Option<bool>) -> &'static str {
+    if limit_content_width.unwrap_or(true) {
+        "limited"
+    } else {
+        "full"
+    }
+}
+
+fn markdown_preview_width_enabled(cx: &App) -> bool {
+    markdown_preview_width_current(cx) == "limited"
+}
+
+fn markdown_preview_width_set_enabled(enabled: bool, cx: &mut App) -> bool {
+    settings::SettingsStore::global(cx).update_settings_file(
+        <dyn fs::Fs>::global(cx),
+        move |content, _| {
+            content
+                .markdown_preview
+                .get_or_insert_default()
+                .limit_content_width = Some(enabled);
+        },
+    );
+    true
+}
+
+fn markdown_preview_width_current(cx: &App) -> &'static str {
+    markdown_preview_width_option(
+        settings::SettingsStore::global(cx)
+            .merged_settings()
+            .markdown_preview
+            .as_ref()
+            .and_then(|markdown_preview| markdown_preview.limit_content_width),
+    )
+}
+
+fn markdown_preview_width_set_option(option_id: &str, cx: &mut App) -> bool {
+    match option_id {
+        "limited" => markdown_preview_width_set_enabled(true, cx),
+        "full" => markdown_preview_width_set_enabled(false, cx),
+        _ => false,
+    }
+}
+
+const FEATURES: [Feature; 20] = [
     Feature {
         id: "permissions_presets_enabled",
         title: "Permission Presets",
@@ -492,6 +609,26 @@ const FEATURES: [Feature; 18] = [
         set_option: file_nesting_set_option,
     },
     Feature {
+        id: "chat_content_width",
+        title: "Chat Content Width",
+        description: "Center chat content at a maximum width, or stretch it full width. The exact width is set on the Agent settings page.",
+        is_enabled: chat_content_width_enabled,
+        set_enabled: chat_content_width_set_enabled,
+        options: CHAT_CONTENT_WIDTH_OPTIONS,
+        current: chat_content_width_current,
+        set_option: chat_content_width_set_option,
+    },
+    Feature {
+        id: "markdown_preview_width",
+        title: "Markdown Preview Width",
+        description: "Limit markdown preview content to a maximum width, or stretch it full width. The exact width is set on the Markdown Preview settings page.",
+        is_enabled: markdown_preview_width_enabled,
+        set_enabled: markdown_preview_width_set_enabled,
+        options: MARKDOWN_PREVIEW_WIDTH_OPTIONS,
+        current: markdown_preview_width_current,
+        set_option: markdown_preview_width_set_option,
+    },
+    Feature {
         id: "fonts_enabled",
         title: "Imported Fonts",
         description: "Import .ttf, .otf and .ttc files on this page; they appear in every font picker. A removed font stays loaded until restart. Imported fonts stay loaded until restart when turned off.",
@@ -602,6 +739,7 @@ mod tests {
             ids,
             [
                 "chat_checkpoints_enabled",
+                "chat_content_width",
                 "chat_copilotignore_enabled",
                 "chat_custom_agents_enabled",
                 "chat_participants_enabled",
@@ -615,6 +753,7 @@ mod tests {
                 "markdown_custom_css_enabled",
                 "markdown_in_tab_preview_enabled",
                 "markdown_preview_parity_enabled",
+                "markdown_preview_width",
                 "markdown_source_button_side",
                 "new_thread_split_button_enabled",
                 "permissions_presets_enabled",
@@ -679,7 +818,9 @@ mod tests {
         assert!(feature("chat_checkpoints_enabled").is_some());
         assert!(feature("fonts_enabled").is_some());
         assert!(feature("file_nesting_enabled").is_some());
-        assert_eq!(FEATURES.len(), 18);
+        assert!(feature("chat_content_width").is_some());
+        assert!(feature("markdown_preview_width").is_some());
+        assert_eq!(FEATURES.len(), 20);
         assert!(feature("Permission Presets").is_none());
         assert!(feature("").is_none());
     }
@@ -750,6 +891,27 @@ mod tests {
                 ("openvsx", "Local + Open VSX"),
             ]
         );
+        assert_eq!(
+            option_ids(feature("chat_content_width").expect("feature")),
+            [("centered", "Centered"), ("full", "Full width")]
+        );
+        assert_eq!(
+            option_ids(feature("markdown_preview_width").expect("feature")),
+            [("limited", "Limited"), ("full", "Full width")]
+        );
+    }
+
+    #[test]
+    fn test_content_width_rows_resolve_from_effective_limit() {
+        // `current` feeds these mappings the effective (merged) value, so
+        // the `Some` arms are the default.json values: agent
+        // `limit_content_width: true`, markdown_preview `false`.
+        assert_eq!(chat_content_width_option(Some(true)), "centered");
+        assert_eq!(chat_content_width_option(Some(false)), "full");
+        assert_eq!(chat_content_width_option(None), "centered");
+        assert_eq!(markdown_preview_width_option(Some(false)), "full");
+        assert_eq!(markdown_preview_width_option(Some(true)), "limited");
+        assert_eq!(markdown_preview_width_option(None), "limited");
     }
 
     #[test]
@@ -786,11 +948,13 @@ mod tests {
             ids.sort_unstable();
             ids.dedup();
             assert_eq!(ids.len(), total, "{}", feature.id);
-            // The source-button-side row has no off state; Left leads.
-            let expected_first = if feature.id == "markdown_source_button_side" {
-                "left"
-            } else {
-                "off"
+            // The source-button-side row has no off state; Left leads. The
+            // width rows lead with their limited/centered state.
+            let expected_first = match feature.id {
+                "markdown_source_button_side" => "left",
+                "chat_content_width" => "centered",
+                "markdown_preview_width" => "limited",
+                _ => "off",
             };
             assert_eq!(feature.options[0].id, expected_first, "{}", feature.id);
         }

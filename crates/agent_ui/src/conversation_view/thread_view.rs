@@ -8285,8 +8285,47 @@ impl ThreadView {
             cx.processor(move |this, index: usize, window, cx| {
                 let entries = this.thread.read(cx).entries();
                 if let Some(entry) = entries.get(index) {
+                    // Animate only the newest user message: the virtualized
+                    // list unmounts off-screen items, so animating every
+                    // entry would replay the fade on scroll-back.
+                    let entry_animation_id = match entry {
+                        AgentThreadEntry::UserMessage(message)
+                            if !entries
+                                .iter()
+                                .skip(index + 1)
+                                .any(|entry| matches!(entry, AgentThreadEntry::UserMessage(_))) =>
+                        {
+                            let suffix = message
+                                .client_id
+                                .as_ref()
+                                .map(|client_id| client_id.message_id().0.to_string())
+                                .unwrap_or_else(|| index.to_string());
+                            Some(gpui::SharedString::from(format!(
+                                "chat-user-entry-{}-{suffix}",
+                                this.session_id.0
+                            )))
+                        }
+                        _ => None,
+                    };
                     let rendered = this.render_entry(index, entries.len(), entry, window, cx);
-                    centered_container(rendered.into_any_element()).into_any_element()
+                    let rendered = match entry_animation_id {
+                        Some(animation_id) => div()
+                            .id(animation_id.clone())
+                            .relative()
+                            .w_full()
+                            .child(rendered)
+                            .with_animation(
+                                animation_id,
+                                Animation::new(Duration::from_millis(120))
+                                    .with_easing(gpui::ease_out_quint()),
+                                |element, delta| {
+                                    element.opacity(delta).top(px((1.0 - delta) * 2.0))
+                                },
+                            )
+                            .into_any_element(),
+                        None => rendered.into_any_element(),
+                    };
+                    centered_container(rendered).into_any_element()
                 } else if this.generating_indicator_in_list {
                     let confirmation = this.thread.read(cx).is_waiting_for_confirmation()
                         || this.has_pending_request_elicitation(cx);

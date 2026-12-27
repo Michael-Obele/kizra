@@ -15,10 +15,10 @@ use editor::{
     SelectionEffects,
 };
 use gpui::{
-    Action, AnyElement, App, ClipboardItem, Context, Entity, EntityId, EventEmitter, FocusHandle,
-    Focusable, Global, ImageSource, InteractiveElement, IntoElement, IsZero, Pixels, Render,
-    Resource, RetainAllImageCache, ScrollEvent, ScrollHandle, SharedString, SharedUri,
-    Subscription, Task, WeakEntity, Window, point, px,
+    Action, Animation, AnimationExt, AnyElement, App, ClipboardItem, Context, Entity, EntityId,
+    EventEmitter, FocusHandle, Focusable, Global, ImageSource, InteractiveElement, IntoElement,
+    IsZero, Pixels, Render, Resource, RetainAllImageCache, ScrollEvent, ScrollHandle, SharedString,
+    SharedUri, Subscription, Task, WeakEntity, Window, ease_out_quint, point, px,
 };
 use language::{Buffer, LanguageRegistry};
 use markdown::{
@@ -2480,6 +2480,15 @@ impl Render for MarkdownPreviewView {
         let bg_color = theme.colors().editor_background;
         let preview_font_size = ThemeSettings::get_global(cx).markdown_preview_font_size(cx);
         let hovered_url = self.hovered_url.clone();
+        let active_buffer_id = self
+            .active_editor
+            .as_ref()
+            .and_then(|state| {
+                let editor = state.editor.read(cx);
+                let buffer = editor.buffer().read(cx).as_singleton()?;
+                Some(buffer.read(cx).remote_id().to_proto())
+            })
+            .unwrap_or(0);
         div()
             .image_cache(self.image_cache.clone())
             .id("MarkdownPreview")
@@ -2608,6 +2617,11 @@ impl Render for MarkdownPreviewView {
                         .child(LinkPreview::new(hovered_url.as_ref(), cx)),
                 )
             })
+            .with_animation(
+                ("markdown-preview-content", active_buffer_id),
+                Animation::new(Duration::from_millis(120)).with_easing(ease_out_quint()),
+                |element, delta| element.opacity(delta),
+            )
     }
 }
 
