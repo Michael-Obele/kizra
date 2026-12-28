@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Regenerate the fork section of CHANGELOG.md from git history.
+
+Source of truth is the commit history between the upstream merge-base and
+HEAD, filtered to commits that touch files in the actual fork diff
+(merge-base..HEAD). Upstream bot version commits, bot authors, and upstream
+cherry-picks (subjects carrying (#NNNN) refs) are excluded so upstream noise
+never lands in user-facing notes.
+
+Usage:
+  script/fork-changelog           # rewrite CHANGELOG.md in place
+  script/fork-changelog --check   # exit 1 if CHANGELOG.md is stale (CI)
+
+The generated block lives between the fork-changelog markers under
+## [Unreleased]. Anything in CHANGELOG.md outside those markers is curated
+by hand and preserved verbatim.
+"""
+
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CHANGELOG = ROOT / "CHANGELOG.md"
+START = "<!-- fork-changelog:generated:start -->"
+END = "<!-- fork-changelog:generated:end -->"
+
+UPSTREAM_PR_RE = re.compile(r"\(#\d+\)")
+BOT_VERSION_RE = re.compile(r"^v\d+\.\d+\.x (stable|preview)\b")
+CONVENTIONAL_RE = re.compile(r"^([A-Za-z]+)(\([^)]*\))?!?:\s*(.+)$")
+KNOWN_TYPES = {"feat", "fix", "ci", "docs", "test", "chore", "refactor", "perf", "style", "build", "revert"}
+
+
+def git(*args: str) -> str:
+    return subprocess.run(
+        ["git", *args], cwd=ROOT, check=True, capture_output=True, text=True
+    ).stdout
+
+
+def range_start(base_ref: str) -> str:
+    """Newest upstream-sync merge on first-parent history, else the merge-base.
+
+    [Unreleased] means "since the last upstream merge": earlier fork work
+    already shipped in nightly builds before that sync.
+    """
+    merges = git(
+        "log", "--first-parent", "--merges", "--format=%H %s", "-20", "HEAD"
+    ).splitlines()
+    for line in merges:
+        sha, _, subject = line.partition(" ")
+        if "upstream" in subject.lower() or subject.startswith("Merge tag"):
+            return sha
+    return git("merge-base", "HEAD", base_ref).strip()
+
+
+def fork_entries(base_ref: str) -> dict[str, list[str]]:
+    merge_base = git("merge-base", "HEAD", base_ref).strip()
+    fork_paths = set(git("diff", "--name-only", merge_base, "HEAD").splitlines())
+    start = range_start(base_ref)
+
+    raw = git(
+        "log", "--no-merges", "--format=%H%x1f%s%x1f%an%x1f%ae", f"{start}..HEAD"
+    )
+    buckets: dict[str, list[str]] = {"Added": [], "Changed": [], "Fixed": []}
+    seen: set[str] = set()
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        sha, subject, author_name, author_email = line.split("\x1f", 3)
+        if "zed-zippy[bot]" in author_name or BOT_VERSION_RE.match(subject):
+            continue
+        if UPSTREAM_PR_RE.search(subject):
+            continue
+        touched = git("diff-tree", "--no-commit-id", "--name-only", "-r", sha).splitlines()
+        if not any(path in fork_paths for path in touched):
+            continue
+
+        match = CONVENTIONAL_RE.match(subject)
+        kind = match.group(1).lower() if match else ""
+        text = match.group(3) if match and kind in KNOWN_TYPES else subject
+        if kind not in KNOWN_TYPES:
+            kind = ""
+        text = text.rstrip(".")
+        if text and text[0].islower():
+            text = text[0].upper() + text[1:]
+        normalized = re.sub(r"[^a-z0-9 ]", "", text.lower()).strip()
+        if normalized in seen:
+            continue
+        seen.add(normalized)
+        if kind == "feat":
+            bucket = "Added"
+        elif kind in ("fix", "bugfix", "perf"):
+            bucket = "Fixed"
+        else:
+            bucket = "Changed"
+        buckets[bucket].append(f"- {text} ({sha[:7]})")
+    return buckets
+
+
+def render(buckets: dict[str, list[str]]) -> str:
+    lines = [START]
+    for heading in ("Added", "Changed", "Fixed"):
+        entries = buckets.get(heading, [])
+        if not entries:
+            continue
+        lines += ["", f"### {heading}", "", *entries]
+    lines += ["", END]
+    return "\n".join(lines)
+
+
+def apply_to_changelog(generated: str) -> str:
+    if CHANGELOG.is_file():
+        content = CHANGELOG.read_text()
+    else:
+        content = (
+            "# Changelog\n\n"
+            "All notable changes to Kizra, the unofficial fork of Zed, are\n"
+            "documented here. Format follows Keep a Changelog.\n\n"
+            "## [Unreleased]\n"
+        )
+    if START in content and END in content:
+        before, _, rest = content.partition(START)
+        _, _, after = rest.partition(END)
+        return f"{before}{generated}{after}"
+    if "## [Unreleased]" in content:
+        return content.replace("## [Unreleased]\n", f"## [Unreleased]\n\n{generated}\n", 1)
+    return content.rstrip() + f"\n\n## [Unreleased]\n\n{generated}\n"
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    check = "--check" in args
+    base_ref = "upstream/main"
+    for arg in args:
+        if arg.startswith("--base="):
+            base_ref = arg.split("=", 1)[1]
+    try:
+        generated = render(fork_entries(base_ref))
+    except subprocess.CalledProcessError as error:
+        print(f"fork-changelog: {error}", file=sys.stderr)
+        print(
+            f"fork-changelog: base ref '{base_ref}' unavailable; "
+            "fetch upstream first (git fetch upstream).",
+            file=sys.stderr,
+        )
+        return 2
+
+    updated = apply_to_changelog(generated)
+    if check:
+        current = CHANGELOG.read_text() if CHANGELOG.is_file() else ""
+        if current != updated:
+            print("fork-changelog: CHANGELOG.md is stale; run script/fork-changelog")
+            return 1
+        print("fork-changelog OK: CHANGELOG.md is current")
+        return 0
+    CHANGELOG.write_text(updated)
+    print("fork-changelog: CHANGELOG.md updated")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

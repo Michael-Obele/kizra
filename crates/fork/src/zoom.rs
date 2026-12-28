@@ -15,16 +15,17 @@
 //! hand-set `ui_font_size` that coincides with the zoomed value.
 //!
 //! Zoom scope (`zoom_scope`, default `surface`) decides what the zoom keys
-//! scale: the whole app via the level above (`global`, the original
-//! behaviour), or only the focused surface (`surface`): the upstream
-//! buffer actions for an editor or the agent panel, the persisted
-//! `project_panel_font_size` / `terminal.font_size` settings for those
-//! panels, and the global level for anything else.
+//! scale when App Zoom is on: `global` applies the persisted level app-wide,
+//! `surface` scales the focused panel (UI font on Welcome/Onboarding, buffer
+//! zoom elsewhere, panel font size on project panel/terminal). Off is vanilla Zed.
 
 use fs::Fs;
 use gpui::{App, Global, KeyContext, KeystrokeEvent, ReadGlobal as _, Window, px};
 use settings::{Settings as _, SettingsStore};
-use theme_settings::{ThemeSettings, adjust_ui_font_size, clamp_font_size, reset_ui_font_size};
+use theme_settings::{
+    ThemeSettings, adjust_ui_font_size, clamp_font_size, decrease_buffer_font_size,
+    increase_buffer_font_size, reset_buffer_font_size, reset_ui_font_size,
+};
 
 use crate::config;
 
@@ -126,33 +127,26 @@ pub fn init(cx: &mut App) {
         last_raw_ui_font_size: raw_ui_font_size(cx),
     });
     cx.on_action(|_: &ZoomIn, cx| {
-        zoom_by(ZOOM_STEP, cx);
+        palette_zoom(ZoomDirection::In, cx);
     });
     cx.on_action(|_: &ZoomOut, cx| {
-        zoom_by(-ZOOM_STEP, cx);
+        palette_zoom(ZoomDirection::Out, cx);
     });
     cx.on_action(|_: &ResetZoom, cx| {
-        if enabled(cx) && zoom_level(cx) != DEFAULT_ZOOM_LEVEL {
-            set_zoom_level(DEFAULT_ZOOM_LEVEL, cx);
-        }
+        palette_zoom(ZoomDirection::Reset, cx);
     });
     apply_level(level, cx);
-    // Upstream's theme_settings observer clears the shared UiFontSize
-    // override whenever the raw `ui_font_size` setting changes; re-apply
-    // our level afterwards. Registered after theme_settings::init, so gpui
-    // runs that observer first on a settings change.
+    // kizra_fork::init runs before theme_settings::init in main.rs, so our
+    // observer sees the pre-clear state; defer past upstream's observer so
+    // reconciliation runs after it clears the UiFontSize override.
     cx.observe_global::<SettingsStore>(|cx| {
-        reconcile_after_settings_change(cx);
+        cx.defer(|cx| reconcile_after_settings_change(cx));
     })
     .detach();
-    // Surface scope is resolved here, before keymap dispatch, because the
-    // App-level zoom handlers above receive no Window or focus context.
-    // Bound contextual keymap entries cannot do this: context-free bindings
-    // score at the deepest depth, so a contextual Editor/AgentPanel binding
-    // would lose to the upstream buffer-zoom and fork global bindings, and
-    // programmatic `bind_keys` are wiped whenever the user keymap reloads.
+    // The focused surface is resolved here, before keymap dispatch, because
+    // the App-level palette handlers above receive no Window or focus context.
     cx.intercept_keystrokes(|event, window, cx| {
-        intercept_surface_zoom(event, window, cx);
+        intercept_zoom_keys(event, window, cx);
     })
     .detach();
 }
@@ -170,6 +164,7 @@ pub fn set_scope(scope: ZoomScope, cx: &mut App) -> bool {
         return false;
     }
     cx.set_global(ZoomScopeGlobal(scope));
+    apply_level(zoom_level(cx), cx);
     true
 }
 
@@ -255,17 +250,27 @@ enum ZoomSurface {
 }
 
 /// Classifies a keystroke as a zoom key. Exactly one primary modifier
-/// (Ctrl, or Cmd/platform) must be held; Shift is allowed because `+` and
-/// `_` are shifted keys on common layouts and upstream also binds
-/// Ctrl-Shift-= to buffer zoom.
+/// (Ctrl, or Cmd/platform) must be held; on macOS only Cmd counts, so the
+/// Pane's Ctrl+/- and Ctrl+0 bindings are not stolen. Shift is allowed
+/// because `+` and `_` are shifted keys on common layouts and upstream
+/// also binds Ctrl-Shift-= to buffer zoom.
 fn surface_zoom_direction(
     key: &str,
     control: bool,
     platform: bool,
     alt: bool,
     function: bool,
+    control_primary_allowed: bool,
 ) -> Option<ZoomDirection> {
-    if alt || function || control == platform {
+    if alt || function {
+        return None;
+    }
+    let primary = if control_primary_allowed {
+        control != platform
+    } else {
+        platform && !control
+    };
+    if !primary {
         return None;
     }
     match key {
@@ -294,32 +299,133 @@ fn surface_for_contexts(context_stack: &[KeyContext]) -> Option<ZoomSurface> {
         .map(|(_, surface)| *surface)
 }
 
-fn intercept_surface_zoom(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
-    if !enabled(cx) || scope(cx) != ZoomScope::Surface {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZoomAction {
+    Vanilla,
+    Global,
+    UiFont,
+    BufferDispatch,
+    BufferDirect,
+    ProjectPanelFont,
+    TerminalFont,
+}
+
+fn zoom_action(
+    enabled_value: bool,
+    scope: ZoomScope,
+    surface: Option<ZoomSurface>,
+    ui_context: bool,
+    keybind_modal: bool,
+) -> ZoomAction {
+    // Keymap-editor recording has its own focus-time interceptor that must
+    // see the raw keystroke.
+    if keybind_modal || !enabled_value {
+        return ZoomAction::Vanilla;
+    }
+    match scope {
+        ZoomScope::Global => ZoomAction::Global,
+        ZoomScope::Surface => {
+            if ui_context {
+                return ZoomAction::UiFont;
+            }
+            match surface {
+                Some(ZoomSurface::AgentPanel) => ZoomAction::BufferDispatch,
+                Some(ZoomSurface::ProjectPanel) => ZoomAction::ProjectPanelFont,
+                Some(ZoomSurface::Terminal) => ZoomAction::TerminalFont,
+                Some(ZoomSurface::Editor) | None => ZoomAction::BufferDirect,
+            }
+        }
+    }
+}
+
+fn is_ui_zoom_context(context_stack: &[KeyContext]) -> bool {
+    context_stack
+        .iter()
+        .any(|context| context.contains("Welcome") || context.contains("Onboarding"))
+}
+
+fn is_keybind_modal_context(context_stack: &[KeyContext]) -> bool {
+    context_stack
+        .iter()
+        .any(|context| context.contains("KeybindEditorModal"))
+}
+
+fn apply_global_zoom(direction: ZoomDirection, cx: &mut App) {
+    if !enabled(cx) {
         return;
     }
+    match direction {
+        ZoomDirection::In => zoom_by(ZOOM_STEP, cx),
+        ZoomDirection::Out => zoom_by(-ZOOM_STEP, cx),
+        ZoomDirection::Reset => {
+            if zoom_level(cx) != DEFAULT_ZOOM_LEVEL {
+                set_zoom_level(DEFAULT_ZOOM_LEVEL, cx);
+            }
+        }
+    }
+}
+
+fn apply_buffer_zoom(direction: ZoomDirection, cx: &mut App) {
+    match direction {
+        ZoomDirection::In => increase_buffer_font_size(cx),
+        ZoomDirection::Out => decrease_buffer_font_size(cx),
+        ZoomDirection::Reset => reset_buffer_font_size(cx),
+    }
+}
+
+fn apply_ui_zoom(direction: ZoomDirection, cx: &mut App) {
+    match direction {
+        ZoomDirection::In => adjust_ui_font_size(cx, |size| size + px(1.0)),
+        ZoomDirection::Out => adjust_ui_font_size(cx, |size| size - px(1.0)),
+        ZoomDirection::Reset => reset_ui_font_size(cx),
+    }
+}
+
+fn palette_zoom_action(enabled_value: bool, scope: ZoomScope) -> ZoomAction {
+    if enabled_value && scope == ZoomScope::Global {
+        ZoomAction::Global
+    } else {
+        ZoomAction::BufferDirect
+    }
+}
+
+fn palette_zoom(direction: ZoomDirection, cx: &mut App) {
+    match palette_zoom_action(enabled(cx), scope(cx)) {
+        ZoomAction::Global => apply_global_zoom(direction, cx),
+        _ => apply_buffer_zoom(direction, cx),
+    }
+}
+
+fn intercept_zoom_keys(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
     let modifiers = event.keystroke.modifiers;
+    let control_primary_allowed = cx.platform_info().os != gpui::OperatingSystem::Mac;
     let Some(direction) = surface_zoom_direction(
         &event.keystroke.key,
         modifiers.control,
         modifiers.platform,
         modifiers.alt,
         modifiers.function,
+        control_primary_allowed,
     ) else {
         return;
     };
-    let Some(surface) = surface_for_contexts(&event.context_stack) else {
-        // No recognised surface (title bar, welcome, ...): fall through to
-        // the context-free fork binding, which zooms the whole app.
-        return;
-    };
-    cx.stop_propagation();
-    match surface {
-        // Reuse the upstream buffer-zoom actions rather than duplicating
-        // their handlers: the editor reaches the workspace App handler,
-        // the agent panel intercepts them on its own element (and
-        // propagates to the workspace when a terminal is visible there).
-        ZoomSurface::Editor | ZoomSurface::AgentPanel => {
+    let decision = zoom_action(
+        enabled(cx),
+        scope(cx),
+        surface_for_contexts(&event.context_stack),
+        is_ui_zoom_context(&event.context_stack),
+        is_keybind_modal_context(&event.context_stack),
+    );
+    if decision != ZoomAction::Vanilla {
+        cx.stop_propagation();
+    }
+    match decision {
+        ZoomAction::Vanilla => {}
+        ZoomAction::Global => apply_global_zoom(direction, cx),
+        ZoomAction::UiFont => apply_ui_zoom(direction, cx),
+        // The agent panel element decides between agent fonts and
+        // propagating to the workspace's buffer-zoom handler.
+        ZoomAction::BufferDispatch => {
             let action: Box<dyn gpui::Action> = match direction {
                 ZoomDirection::In => {
                     Box::new(zed_actions::IncreaseBufferFontSize { persist: false })
@@ -333,10 +439,11 @@ fn intercept_surface_zoom(event: &KeystrokeEvent, window: &mut Window, cx: &mut 
             };
             window.dispatch_action(action, cx);
         }
-        ZoomSurface::ProjectPanel => {
+        ZoomAction::BufferDirect => apply_buffer_zoom(direction, cx),
+        ZoomAction::ProjectPanelFont => {
             adjust_panel_font_size(PanelFontSizeTarget::ProjectPanel, panel_step(direction), cx)
         }
-        ZoomSurface::Terminal => {
+        ZoomAction::TerminalFont => {
             adjust_panel_font_size(PanelFontSizeTarget::Terminal, panel_step(direction), cx)
         }
     }
@@ -406,15 +513,19 @@ fn adjust_panel_font_size(target: PanelFontSizeTarget, delta: Option<f32>, cx: &
     .detach();
 }
 
+fn level_applies(enabled_value: bool, scope: ZoomScope, level: f64) -> bool {
+    enabled_value && scope == ZoomScope::Global && level != DEFAULT_ZOOM_LEVEL
+}
+
 fn apply_level(level: f64, cx: &mut App) {
     set_last_raw_ui_font_size(cx, raw_ui_font_size(cx));
-    if !enabled(cx) || level == DEFAULT_ZOOM_LEVEL {
+    if level_applies(enabled(cx), scope(cx), level) {
+        let base_font_size = ThemeSettings::get_global(cx).ui_font_size_settings();
+        let effective = clamp_font_size(px(base_font_size.as_f32() * level as f32));
+        adjust_ui_font_size(cx, |_| effective);
+    } else {
         reset_ui_font_size(cx);
-        return;
     }
-    let base_font_size = ThemeSettings::get_global(cx).ui_font_size_settings();
-    let effective = clamp_font_size(px(base_font_size.as_f32() * level as f32));
-    adjust_ui_font_size(cx, |_| effective);
 }
 
 /// Re-reads the fork config after a corrupt-config repair rewrote it and
@@ -480,7 +591,7 @@ fn zoom_reconcile_action(level: f64, raw: f32, current: f32, last_raw: f32) -> Z
 
 fn reconcile_after_settings_change(cx: &mut App) {
     let raw = raw_ui_font_size(cx);
-    if !enabled(cx) {
+    if !enabled(cx) || scope(cx) != ZoomScope::Global {
         set_last_raw_ui_font_size(cx, raw);
         return;
     }
@@ -532,6 +643,9 @@ mod tests {
         assert_eq!(zoom_reconcile_action(1.5, 16.0, 24.0, 14.0), AlreadyApplied);
         // Raw changed and upstream cleared the override: re-apply.
         assert_eq!(zoom_reconcile_action(1.5, 16.0, 16.0, 14.0), Reapply);
+        // Pre-clear state (still last_raw * level): the deferred pass in
+        // init classifies this post-clear instead.
+        assert_eq!(zoom_reconcile_action(1.5, 16.0, 21.0, 14.0), Unchanged);
         // Persisted bake: raw became last_raw * level (21), or that +1px.
         assert_eq!(
             zoom_reconcile_action(1.5, 21.0, 21.0, 14.0),
@@ -571,30 +685,51 @@ mod tests {
     #[test]
     fn test_surface_zoom_direction() {
         assert_eq!(
-            surface_zoom_direction("=", true, false, false, false),
+            surface_zoom_direction("=", true, false, false, false, true),
             Some(ZoomDirection::In)
         );
         assert_eq!(
-            surface_zoom_direction("+", false, true, false, false),
+            surface_zoom_direction("+", false, true, false, false, true),
             Some(ZoomDirection::In)
         );
         assert_eq!(
-            surface_zoom_direction("-", true, false, false, false),
+            surface_zoom_direction("-", true, false, false, false, true),
             Some(ZoomDirection::Out)
         );
         assert_eq!(
-            surface_zoom_direction("0", true, false, false, false),
+            surface_zoom_direction("0", true, false, false, false, true),
             Some(ZoomDirection::Reset)
         );
         // No primary modifier, both primaries, or Alt/Fn held: not a zoom key.
         assert_eq!(
-            surface_zoom_direction("=", false, false, false, false),
+            surface_zoom_direction("=", false, false, false, false, true),
             None
         );
-        assert_eq!(surface_zoom_direction("=", true, true, false, false), None);
-        assert_eq!(surface_zoom_direction("=", true, false, true, false), None);
-        assert_eq!(surface_zoom_direction("=", true, false, false, true), None);
-        assert_eq!(surface_zoom_direction("a", true, false, false, false), None);
+        assert_eq!(
+            surface_zoom_direction("=", true, true, false, false, true),
+            None
+        );
+        assert_eq!(
+            surface_zoom_direction("=", true, false, true, false, true),
+            None
+        );
+        assert_eq!(
+            surface_zoom_direction("=", true, false, false, true, true),
+            None
+        );
+        assert_eq!(
+            surface_zoom_direction("a", true, false, false, false, true),
+            None
+        );
+        // On macOS only the platform modifier is primary, so Ctrl stays with Pane.
+        assert_eq!(
+            surface_zoom_direction("=", true, false, false, false, false),
+            None
+        );
+        assert_eq!(
+            surface_zoom_direction("=", false, true, false, false, false),
+            Some(ZoomDirection::In)
+        );
     }
 
     #[test]
@@ -607,6 +742,14 @@ mod tests {
         // An editor inside the agent panel zooms the agent surface.
         assert_eq!(
             surface_for_contexts(&[context("Editor"), context("AgentPanel")]),
+            Some(ZoomSurface::AgentPanel)
+        );
+        assert_eq!(
+            surface_for_contexts(&[context("Editor"), context("ProjectPanel")]),
+            Some(ZoomSurface::ProjectPanel)
+        );
+        assert_eq!(
+            surface_for_contexts(&[context("AgentPanel"), context("Terminal")]),
             Some(ZoomSurface::AgentPanel)
         );
         assert_eq!(
@@ -626,5 +769,147 @@ mod tests {
         assert_eq!(panel_step(ZoomDirection::In), Some(1.0));
         assert_eq!(panel_step(ZoomDirection::Out), Some(-1.0));
         assert_eq!(panel_step(ZoomDirection::Reset), None);
+    }
+
+    #[test]
+    fn test_zoom_action_matrix() {
+        use ZoomAction::*;
+        assert_eq!(
+            zoom_action(
+                false,
+                ZoomScope::Global,
+                Some(ZoomSurface::Editor),
+                false,
+                false
+            ),
+            Vanilla
+        );
+        assert_eq!(
+            zoom_action(false, ZoomScope::Surface, None, false, false),
+            Vanilla
+        );
+        assert_eq!(
+            zoom_action(
+                true,
+                ZoomScope::Global,
+                Some(ZoomSurface::Editor),
+                false,
+                false
+            ),
+            Global
+        );
+        assert_eq!(
+            zoom_action(true, ZoomScope::Global, None, false, false),
+            Global
+        );
+        assert_eq!(
+            zoom_action(true, ZoomScope::Global, None, true, false),
+            Global
+        );
+        assert_eq!(
+            zoom_action(true, ZoomScope::Surface, None, false, false),
+            BufferDirect
+        );
+        assert_eq!(
+            zoom_action(
+                true,
+                ZoomScope::Surface,
+                Some(ZoomSurface::Editor),
+                false,
+                false
+            ),
+            BufferDirect
+        );
+        assert_eq!(
+            zoom_action(
+                true,
+                ZoomScope::Surface,
+                Some(ZoomSurface::AgentPanel),
+                false,
+                false
+            ),
+            BufferDispatch
+        );
+        assert_eq!(
+            zoom_action(
+                true,
+                ZoomScope::Surface,
+                Some(ZoomSurface::ProjectPanel),
+                false,
+                false
+            ),
+            ProjectPanelFont
+        );
+        assert_eq!(
+            zoom_action(
+                true,
+                ZoomScope::Surface,
+                Some(ZoomSurface::Terminal),
+                false,
+                false
+            ),
+            TerminalFont
+        );
+        assert_eq!(
+            zoom_action(true, ZoomScope::Surface, None, true, false),
+            UiFont
+        );
+        assert_eq!(
+            zoom_action(
+                true,
+                ZoomScope::Surface,
+                Some(ZoomSurface::Editor),
+                true,
+                false
+            ),
+            UiFont
+        );
+        assert_eq!(
+            zoom_action(true, ZoomScope::Surface, None, false, true),
+            Vanilla
+        );
+        assert_eq!(
+            zoom_action(true, ZoomScope::Global, None, false, true),
+            Vanilla
+        );
+    }
+
+    #[test]
+    fn test_palette_zoom_action() {
+        use ZoomAction::*;
+        assert_eq!(palette_zoom_action(true, ZoomScope::Global), Global);
+        assert_eq!(palette_zoom_action(true, ZoomScope::Surface), BufferDirect);
+        assert_eq!(palette_zoom_action(false, ZoomScope::Global), BufferDirect);
+        assert_eq!(palette_zoom_action(false, ZoomScope::Surface), BufferDirect);
+    }
+
+    #[test]
+    fn test_is_ui_zoom_context() {
+        let context = |name: &str| KeyContext::parse(name).expect("valid context");
+        assert!(is_ui_zoom_context(&[context("Welcome")]));
+        assert!(is_ui_zoom_context(&[context("Onboarding")]));
+        assert!(is_ui_zoom_context(&[context("Editor"), context("Welcome")]));
+        assert!(!is_ui_zoom_context(&[context("Editor")]));
+        assert!(!is_ui_zoom_context(&[]));
+    }
+
+    #[test]
+    fn test_is_keybind_modal_context() {
+        let context = |name: &str| KeyContext::parse(name).expect("valid context");
+        assert!(is_keybind_modal_context(&[context("KeybindEditorModal")]));
+        assert!(is_keybind_modal_context(&[
+            context("Editor"),
+            context("KeybindEditorModal")
+        ]));
+        assert!(!is_keybind_modal_context(&[context("Editor")]));
+        assert!(!is_keybind_modal_context(&[]));
+    }
+
+    #[test]
+    fn test_level_applies() {
+        assert!(level_applies(true, ZoomScope::Global, 1.5));
+        assert!(!level_applies(true, ZoomScope::Surface, 1.5));
+        assert!(!level_applies(false, ZoomScope::Global, 1.5));
+        assert!(!level_applies(true, ZoomScope::Global, 1.0));
     }
 }

@@ -69,3 +69,7 @@ crates/docs_preprocessor/actions.json
 .local*
 .cache
 script/sync-upstream
+
+# Website build state (website/ is a standalone static site, not a workspace member)
+/website/node_modules/
+/website/.svelte-kit/

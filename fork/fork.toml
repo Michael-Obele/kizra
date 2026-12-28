@@ -89,9 +89,6 @@ upstream = "zed-industries/zed"
 "crates/settings_content/src/workspace.rs" = { owner = "ui", max_lines = 24, reason = "ProjectPanelFileNestingSettingsContent (enabled, ordered patterns map) for project_panel.file_nesting." }
 "crates/settings_content/src/theme.rs" = { owner = "ui", max_lines = 19, reason = "project_panel_font_size and title_bar_font_size ThemeSettingsContent fields (fall back to ui_font_size)." }
 "crates/theme_settings/src/settings.rs" = { owner = "ui", max_lines = 56, reason = "project_panel_font_size/title_bar_font_size runtime resolution with ui_font_size fallback; explicit panel sizes scale with the effective UI size under zoom." }
-"assets/keymaps/default-linux.json" = { owner = "ui", max_lines = 14, reason = "Context-free kizra_zoom ZoomIn/ZoomOut/ResetZoom block placed after the buffer-zoom block so app zoom wins Ctrl+/- ties (buffer zoom via palette)." }
-"assets/keymaps/default-windows.json" = { owner = "ui", max_lines = 14, reason = "Context-free kizra_zoom ZoomIn/ZoomOut/ResetZoom block placed after the buffer-zoom block so app zoom wins Ctrl+/- ties (buffer zoom via palette)." }
-"assets/keymaps/default-macos.json" = { owner = "ui", max_lines = 14, reason = "Context-free kizra_zoom ZoomIn/ZoomOut/ResetZoom block placed after the buffer-zoom block so app zoom wins Cmd+/- ties (buffer zoom via palette)." }
 "crates/project_panel/src/project_panel_settings.rs" = { owner = "ui", max_lines = 400, reason = "File nesting runtime settings: compiled parent/child patterns, antfu default pattern map, and VS Code token substitution (capture/basename/extname/dirname)." }
 "crates/project_panel/src/project_panel.rs" = { owner = "ui", max_lines = 726, reason = "File nesting in the project panel: pure sibling-claim computation and GitEntry regrouping at the visible-entries build site, nesting state (collapsed parents, child->parent map), depth+1 rendering, chevron toggle for file parents, keyboard expand/collapse, and unit tests; project_panel_font_size applied to entry labels." }
 "crates/markdown/src/markdown.rs" = { owner = "md", max_lines = 617, reason = "MarkdownOptions breaks/linkify/front-matter threading, parse-generation-tagged last prepainted layout for preview scroll sync, link-open dedupe, missing-image alt-text fallback with decoded/truncated dest display, image max-height bound, markdown math source rendering, footnote definition deferral to document end in reference order, and source-order-independent rendered-text lookups for deferred definitions." }
@@ -128,4 +125,19 @@ upstream = "zed-industries/zed"
 "README.md" = { owner = "docs", max_lines = 2, reason = "Fork documentation and sync policy." }
 "docs/fork-sync.md" = { owner = "docs", max_lines = 8, reason = "Fork documentation and sync policy." }
 "docs/nightly-update-lag.md" = { owner = "docs", max_lines = 3, reason = "Fork documentation and sync policy." }
-".gitignore" = { owner = "repo", max_lines = 3, reason = "Agent scratch state stays untracked." }
+".gitignore" = { owner = "repo", max_lines = 8, reason = "Agent scratch state stays untracked; website build state ignored." }
+
+# Fork-owned additions. These files do not exist upstream, so they are not
+# seams; they are recorded here so syncs never have to guess who owns them.
+# `crates/fork/src/markdown_preview_css.rs` (custom `markdown.styles` CSS
+# subset for the markdown preview) is fork-owned like the rest of
+# `crates/fork/` and needs no seam entry.
+[website]
+path = "website/"
+stack = "SvelteKit, adapter-static; standalone JS project, never a Cargo workspace member and never a root package.json."
+deploy = ".github/workflows/website.yml (GitHub Pages)"
+
+[changelog]
+path = "CHANGELOG.md"
+generator = "script/fork-changelog"
+source = "Fork commits since the last upstream merge that touch the fork diff; upstream bot/cherry-pick noise excluded."

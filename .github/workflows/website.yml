@@ -1,0 +1,60 @@
+# Kizra website + changelog freshness.
+#
+# website/ is a standalone SvelteKit static site (not a Cargo workspace
+# member, no root package.json), so upstream syncs never touch it. This
+# workflow only runs when the site or the changelog changes.
+name: Website
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "website/**"
+      - "CHANGELOG.md"
+      - "script/fork-changelog"
+      - ".github/workflows/website.yml"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: website-pages
+  cancel-in-progress: false
+
+jobs:
+  changelog:
+    name: Changelog is current
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Fetch upstream main for the merge-base
+        run: git fetch https://github.com/zed-industries/zed.git main:refs/remotes/upstream/main
+      - name: Verify CHANGELOG.md against git history
+        run: python3 script/fork-changelog --check
+
+  deploy:
+    name: Build and deploy site
+    if: github.repository_owner == 'Michael-Obele'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Install and build
+        working-directory: website
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: website/build
+      - id: deployment
+        uses: actions/deploy-pages@v4

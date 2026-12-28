@@ -911,7 +911,7 @@ const FEATURES: [Feature; 26] = [
     Feature {
         id: "app_zoom_enabled",
         title: "App Zoom",
-        description: "Zoom with Ctrl/Cmd +/−; the level is remembered between restarts. In Surface scope this level is the fallback for panels without their own zoom.",
+        description: "Zoom with Ctrl/Cmd +/−; the level is remembered between restarts. Off restores Zed's built-in zoom unchanged.",
         is_enabled: zoom::enabled,
         set_enabled: zoom::set_enabled,
         options: OFF_ON_OPTIONS,
@@ -922,7 +922,7 @@ const FEATURES: [Feature; 26] = [
     Feature {
         id: "zoom_scope",
         title: "Zoom Scope",
-        description: "Surface zooms only the focused panel (editor, AI panel, project panel, terminal); Global zooms the whole app.",
+        description: "Surface zooms only the focused panel (editor, AI panel, project panel, terminal; Welcome/Onboarding scale the UI font); panels without their own zoom use Zed's built-in buffer zoom. Global zooms the whole app.",
         is_enabled: zoom_scope_enabled,
         set_enabled: zoom_scope_set_enabled,
         options: ZOOM_SCOPE_OPTIONS,
