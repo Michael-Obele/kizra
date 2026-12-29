@@ -689,7 +689,7 @@ fn title_bar_font_size_set_option(option_id: &str, cx: &mut App) -> bool {
     true
 }
 
-const FEATURES: [Feature; 26] = [
+const FEATURES: [Feature; 27] = [
     Feature {
         id: "permissions_presets_enabled",
         title: "Permission Presets",
