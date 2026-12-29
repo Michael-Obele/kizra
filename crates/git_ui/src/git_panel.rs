@@ -9783,7 +9783,11 @@ impl GitPanel {
                     div()
                         .id(hover_actions_id)
                         .flex_none()
-                        .occlude()
+                        // No .occlude() here (unlike the checkbox wrapper below):
+                        // an occluding hitbox cuts everything beneath it — the
+                        // row's group hitbox included — out of the hover stack,
+                        // so the visible_on_hover buttons would vanish as soon
+                        // as the cursor reaches them.
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
