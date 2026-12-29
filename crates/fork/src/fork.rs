@@ -6,6 +6,7 @@
 
 pub mod about;
 pub mod bridge;
+pub mod chat_fork;
 pub mod chat_participants;
 pub mod chat_sticky;
 pub mod checkpoints;
@@ -48,6 +49,7 @@ pub fn init(cx: &mut App) {
     vscode::init(cx);
     new_thread_button::init(cx);
     chat_sticky::init(cx);
+    chat_fork::init(cx);
     checkpoints::init(cx);
     chat_participants::init(cx);
     slash_prompts::init(cx);

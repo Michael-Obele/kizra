@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use gpui::{App, ReadGlobal as _};
 
 use crate::{
-    chat_participants, chat_sticky, checkpoints, copilotignore, custom_agents, extensions, fonts,
+    chat_fork, chat_participants, chat_sticky, checkpoints, copilotignore, custom_agents,
+    extensions, fonts,
     git_publish, markdown_preview, markdown_preview_css, new_thread_button, permissions,
     prompt_files, skills_dirs, slash_prompts, vscode, vscode_import, zoom,
 };
@@ -184,6 +185,7 @@ macro_rules! binary_option_fns {
 
 binary_option_fns!(new_thread_current, new_thread_set_option, new_thread_button);
 binary_option_fns!(chat_sticky_current, chat_sticky_set_option, chat_sticky);
+binary_option_fns!(chat_fork_current, chat_fork_set_option, chat_fork);
 binary_option_fns!(
     slash_prompts_current,
     slash_prompts_set_option,
@@ -777,6 +779,17 @@ const FEATURES: [Feature; 26] = [
         exact_current: None,
     },
     Feature {
+        id: "chat_fork_from_here_enabled",
+        title: "Chat Fork From Here",
+        description: "Shows a Fork button on each finished chat turn; it opens a new thread with the same agent and the conversation up to that turn as context.",
+        is_enabled: chat_fork::enabled,
+        set_enabled: chat_fork::set_enabled,
+        options: OFF_ON_OPTIONS,
+        current: chat_fork_current,
+        set_option: chat_fork_set_option,
+        exact_current: None,
+    },
+    Feature {
         id: "chat_slash_prompts_enabled",
         title: "Builtin Slash Prompts",
         description: "Adds /explain, /fix and /tests slash commands that expand into prompts.",
@@ -1230,6 +1243,7 @@ mod tests {
                 "chat_content_width",
                 "chat_copilotignore_enabled",
                 "chat_custom_agents_enabled",
+                "chat_fork_from_here_enabled",
                 "chat_participants_enabled",
                 "chat_prompt_files_enabled",
                 "chat_skills_dirs_enabled",
@@ -1301,6 +1315,7 @@ mod tests {
         assert!(feature("vscode_extensions_enabled").is_some());
         assert!(feature("new_thread_split_button_enabled").is_some());
         assert!(feature("chat_sticky_scroll_enabled").is_some());
+        assert!(feature("chat_fork_from_here_enabled").is_some());
         assert!(feature("chat_slash_prompts_enabled").is_some());
         assert!(feature("chat_prompt_files_enabled").is_some());
         assert!(feature("chat_copilotignore_enabled").is_some());
@@ -1479,6 +1494,7 @@ mod tests {
         for id in [
             "new_thread_split_button_enabled",
             "chat_sticky_scroll_enabled",
+            "chat_fork_from_here_enabled",
             "chat_slash_prompts_enabled",
             "chat_prompt_files_enabled",
             "chat_copilotignore_enabled",

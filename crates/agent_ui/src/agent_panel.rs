@@ -503,6 +503,18 @@ pub fn init(cx: &mut App) {
                         }
                     },
                 )
+                .register_action(
+                    |workspace, action: &kizra_fork::chat_fork::ForkChatFromHere, window, cx| {
+                        if kizra_fork::chat_fork::enabled(cx) {
+                            if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                                panel.update(cx, |panel, cx| {
+                                    panel.fork_chat_from_here(action, window, cx);
+                                });
+                                workspace.focus_panel::<AgentPanel>(window, cx);
+                            }
+                        }
+                    },
+                )
                 .register_action(|workspace, _: &ExpandMessageEditor, window, cx| {
                     if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
                         workspace.focus_panel::<AgentPanel>(window, cx);
@@ -3577,6 +3589,40 @@ impl AgentPanel {
             })
         })
         .detach_and_log_err(cx);
+    }
+
+    /// Fork seam: open a new thread with the source thread's agent, seeded
+    /// with the transcript dispatched by "Fork from here" as its initial
+    /// prompt (not auto-submitted, so the user reviews it first).
+    fn fork_chat_from_here(
+        &mut self,
+        action: &kizra_fork::chat_fork::ForkChatFromHere,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let agent: Agent = AgentId::new(action.agent_id.clone()).into();
+        let title = action
+            .title
+            .as_ref()
+            .filter(|title| !title.is_empty())
+            .map(|title| SharedString::from(format!("{title} (fork)")));
+        let content = AgentInitialContent::ContentBlock {
+            blocks: vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+                action.transcript.clone(),
+            ))],
+            auto_submit: false,
+        };
+        self.external_thread(
+            Some(agent),
+            None,
+            None,
+            title,
+            Some(content),
+            true,
+            AgentThreadSource::AgentPanel,
+            window,
+            cx,
+        );
     }
 
     fn initial_content_for_thread_summary(

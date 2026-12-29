@@ -8258,15 +8258,72 @@ fn sticky_prompt_for_entries(
     None
 }
 
+/// Fork seam: transcript of the user/assistant text in `entries[0..=entry_ix]`
+/// for "Fork from here". Thought chunks and tool calls are not included,
+/// matching what "Copy This Agent Response" puts on the clipboard.
+/// Returns `None` when the range holds no message text. Very long threads
+/// keep their tail: the newest turns are the context a fork continues from.
+fn fork_transcript_for_entries(
+    entries: &[AgentThreadEntry],
+    entry_ix: usize,
+    cx: &App,
+) -> Option<String> {
+    const FORK_TRANSCRIPT_MAX_CHARS: usize = 100_000;
+    let mut transcript = String::new();
+    for entry in entries.iter().take(entry_ix.saturating_add(1)) {
+        let section = match entry {
+            AgentThreadEntry::UserMessage(message) => {
+                let text = message.content.to_markdown(cx);
+                let text = text.trim();
+                if text.is_empty() {
+                    continue;
+                }
+                format!("## User\n\n{text}\n\n")
+            }
+            AgentThreadEntry::AssistantMessage(message) => {
+                let mut text = String::from("## Assistant\n\n");
+                for chunk in &message.chunks {
+                    if let AssistantMessageChunk::Message { block, .. } = chunk {
+                        let markdown = block.to_markdown(cx);
+                        if !markdown.trim().is_empty() {
+                            text.push_str(markdown.trim());
+                            text.push_str("\n\n");
+                        }
+                    }
+                }
+                if text.trim() == "## Assistant" {
+                    continue;
+                }
+                text
+            }
+            _ => continue,
+        };
+        transcript.push_str(&section);
+    }
+    let transcript = transcript.trim();
+    if transcript.is_empty() {
+        return None;
+    }
+    if transcript.chars().count() > FORK_TRANSCRIPT_MAX_CHARS {
+        let skip = transcript.chars().count() - FORK_TRANSCRIPT_MAX_CHARS;
+        let tail: String = transcript.chars().skip(skip).collect();
+        Some(format!(
+            "[Earlier conversation omitted to fit the fork context.]\n\n{tail}"
+        ))
+    } else {
+        Some(transcript.to_string())
+    }
+}
+
 impl ThreadView {
-    fn sticky_prompt_text(&self, cx: &App) -> Option<SharedString> {
+    fn sticky_prompt_text(&self, cx: &App) -> Option<(usize, SharedString)> {
         if !kizra_fork::chat_sticky::enabled(cx) {
             return None;
         }
         let first_visible_ix = self.list_state.logical_scroll_top().item_ix;
         let entries = self.thread.read(cx).entries();
         sticky_prompt_for_entries(entries, first_visible_ix)
-            .map(|(_, text)| SharedString::from(text))
+            .map(|(entry_ix, text)| (entry_ix, SharedString::from(text)))
     }
 
     fn render_entries(&mut self, cx: &mut Context<Self>) -> List {
@@ -9074,6 +9131,43 @@ impl ThreadView {
                 },
             );
 
+        // Fork seam: seed a new thread with the conversation up to this turn.
+        // Root threads only — forking a subagent transcript into a root
+        // thread would lose the parent context that gives it meaning.
+        let fork_from_here_button = (self.parent_session_id.is_none()
+            && kizra_fork::chat_fork::enabled(cx))
+            .then(|| {
+                let thread = thread.clone();
+                let agent_id = self.agent_id.to_string();
+                let source_title = thread.read(cx).title().map(|title| title.to_string());
+                IconButton::new(("fork_from_here", entry_ix), IconName::GitBranchPlus)
+                    .icon_size(IconSize::Small)
+                    .icon_color(Color::Muted)
+                    .tooltip(Tooltip::text("Fork from Here"))
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        let transcript = {
+                            let thread = thread.read(cx);
+                            fork_transcript_for_entries(thread.entries(), entry_ix, cx)
+                        };
+                        let Some(transcript) = transcript else {
+                            return;
+                        };
+                        let transcript = format!(
+                            "Forked conversation: the transcript below is the original \
+                             thread up to the fork point. Continue from there.\n\n{transcript}"
+                        );
+                        window.dispatch_action(
+                            kizra_fork::chat_fork::ForkChatFromHere {
+                                agent_id: agent_id.clone(),
+                                title: source_title.clone(),
+                                transcript,
+                            }
+                            .boxed_clone(),
+                            cx,
+                        );
+                    }))
+            });
+
         let scroll_to_recent_user_prompt = IconButton::new(
             ("scroll_to_recent_user_prompt", entry_ix),
             IconName::UserArrowUp,
@@ -9214,6 +9308,7 @@ impl ThreadView {
             )
             .when_some(feedback_buttons, |this, buttons| this.child(buttons))
             .when_some(copy_response_button, |this, button| this.child(button))
+            .when_some(fork_from_here_button, |this, button| this.child(button))
             .child(scroll_to_recent_user_prompt)
             .when_some(scroll_to_top, |this, button| this.child(button))
             .into_any_element()
@@ -14983,14 +15078,24 @@ impl Render for ThreadView {
                                 .flex_1()
                                 .size_full()
                                 .child(self.render_entries(cx))
-                                .when_some(sticky_prompt, |this, text| {
+                                .when_some(sticky_prompt, |this, (entry_ix, text)| {
+                                    let sticky_hover_bg =
+                                        cx.theme().colors().element_background;
                                     this.child(
                                         div()
+                                            .id(("sticky_prompt", entry_ix))
                                             .absolute()
                                             .top_0()
                                             .left_0()
                                             .right_0()
                                             .bg(cx.theme().colors().editor_background)
+                                            .hover(move |style| style.bg(sticky_hover_bg))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(
+                                                move |this, _, _, cx| {
+                                                    this.scroll_to_entry(entry_ix, cx);
+                                                },
+                                            ))
                                             .border_b_1()
                                             .border_color(cx.theme().colors().border)
                                             .px_3()
@@ -17092,6 +17197,67 @@ mod tests {
             let (_, text) = sticky_prompt_for_entries(&entries, 1).expect("sticky prompt");
             assert_eq!(text.chars().count(), 501);
             assert!(text.ends_with('…'));
+        });
+    }
+
+    #[gpui::test]
+    fn test_fork_transcript_for_entries(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let language_registry =
+                Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
+            let text_block = |text: &str| {
+                MessageContent::new(
+                    acp_v2::ContentBlock::Text(acp_v2::TextContent::new(text)),
+                    &language_registry,
+                    PathStyle::local(),
+                    cx,
+                )
+            };
+            let user = |text: &str| {
+                AgentThreadEntry::UserMessage(acp_thread::UserMessage {
+                    identity: acp_thread::MessageIdentity::Legacy(None),
+                    meta: None,
+                    client_id: None,
+                    is_optimistic: false,
+                    content: text_block(text),
+                    indented: false,
+                })
+            };
+            let assistant = |text: &str| {
+                AgentThreadEntry::AssistantMessage(acp_thread::AssistantMessage {
+                    chunks: vec![acp_thread::AssistantMessageChunk::Message {
+                        identity: acp_thread::MessageIdentity::Legacy(None),
+                        meta: None,
+                        block: text_block(text),
+                    }],
+                    indented: false,
+                    is_subagent_output: false,
+                })
+            };
+            let other = || AgentThreadEntry::Elicitation(ElicitationEntryId("x".into()));
+            let entries = vec![
+                user("first prompt"),
+                assistant("first answer"),
+                other(),
+                user("second prompt"),
+                assistant("second answer"),
+            ];
+
+            // Fork at the elicitation keeps only what came before it.
+            let transcript = fork_transcript_for_entries(&entries, 2, cx)
+                .expect("fork transcript up to the first turn");
+            assert!(transcript.contains("first prompt"), "{transcript}");
+            assert!(transcript.contains("first answer"), "{transcript}");
+            assert!(!transcript.contains("second prompt"), "{transcript}");
+
+            // Fork at the end keeps everything.
+            let transcript = fork_transcript_for_entries(&entries, 4, cx)
+                .expect("fork transcript to the end");
+            assert!(transcript.contains("second answer"), "{transcript}");
+
+            // No message text in range: nothing to fork from.
+            assert_eq!(fork_transcript_for_entries(&entries[2..3], 0, cx), None);
+            assert!(fork_transcript_for_entries(&entries, usize::MAX, cx).is_some());
         });
     }
 }

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const FORK_CONFIG_FILE: &str = "kizra-fork.json";
 const MAX_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
 const FORK_CONFIG_BACKUP_FILE: &str = "kizra-fork.json.corrupt";
-pub(crate) const KNOWN_TOGGLE_KEYS: [&str; 18] = [
+pub(crate) const KNOWN_TOGGLE_KEYS: [&str; 19] = [
     "permissions_presets_enabled",
     "markdown_preview_parity_enabled",
     "markdown_custom_css_enabled",
@@ -16,6 +16,7 @@ pub(crate) const KNOWN_TOGGLE_KEYS: [&str; 18] = [
     "vscode_extensions_enabled",
     "new_thread_split_button_enabled",
     "chat_sticky_scroll_enabled",
+    "chat_fork_from_here_enabled",
     "chat_slash_prompts_enabled",
     "chat_prompt_files_enabled",
     "chat_copilotignore_enabled",
