@@ -71,6 +71,22 @@ pub fn resolve(kind: &NewThreadKind, available_external_ids: &[String]) -> NewTh
     }
 }
 
+pub fn effective_primary_kind(
+    kind: &NewThreadKind,
+    available_external_ids: &[String],
+    terminal_supported: bool,
+    is_via_collab: bool,
+) -> NewThreadKind {
+    let resolved = resolve(kind, available_external_ids);
+    match resolved {
+        NewThreadKind::Terminal if is_via_collab || !terminal_supported => {
+            NewThreadKind::KizraAgent
+        }
+        NewThreadKind::External(_) if is_via_collab => NewThreadKind::KizraAgent,
+        other => other,
+    }
+}
+
 pub fn init(cx: &mut App) {
     cx.set_global(SplitEnabled(config::load_bool(SPLIT_ENABLED_KEY)));
     cx.set_global(DefaultKind(
@@ -88,8 +104,7 @@ pub fn init(cx: &mut App) {
 }
 
 pub fn enabled(cx: &App) -> bool {
-    cx.try_global::<SplitEnabled>()
-        .is_none_or(|split| split.0)
+    cx.try_global::<SplitEnabled>().is_none_or(|split| split.0)
 }
 
 pub fn set_enabled(enabled: bool, cx: &mut App) -> bool {
@@ -195,6 +210,22 @@ mod tests {
     }
 
     #[test]
+    fn test_primary_terminal_kind_never_forces_an_app_close() {
+        assert_eq!(
+            effective_primary_kind(&NewThreadKind::Terminal, &[], true, false),
+            NewThreadKind::Terminal
+        );
+        assert_eq!(
+            effective_primary_kind(&NewThreadKind::Terminal, &[], false, false),
+            NewThreadKind::KizraAgent
+        );
+        assert_eq!(
+            effective_primary_kind(&NewThreadKind::Terminal, &[], true, true),
+            NewThreadKind::KizraAgent
+        );
+    }
+
+    #[test]
     fn test_resolve_falls_back_when_external_agent_is_unavailable() {
         let available_external_ids = vec!["acme-agent".to_string()];
         assert_eq!(
@@ -220,10 +251,7 @@ mod tests {
             NewThreadKind::KizraAgent
         );
         assert_eq!(
-            resolve(
-                &NewThreadKind::External(AgentId::new("acme-agent")),
-                &[],
-            ),
+            resolve(&NewThreadKind::External(AgentId::new("acme-agent")), &[],),
             NewThreadKind::KizraAgent
         );
     }
