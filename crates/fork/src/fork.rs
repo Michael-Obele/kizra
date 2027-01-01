@@ -11,6 +11,7 @@ pub mod chat_participants;
 pub mod chat_sticky;
 pub mod checkpoints;
 pub mod config;
+pub mod config_import;
 pub mod copilotignore;
 pub mod custom_agents;
 pub mod extensions;
@@ -57,6 +58,7 @@ pub fn init(cx: &mut App) {
     copilotignore::init(cx);
     skills_dirs::init(cx);
     vscode_import::init(cx);
+    config_import::init(cx);
     custom_agents::init(cx);
     fonts::init(cx);
     zoom::init(cx);

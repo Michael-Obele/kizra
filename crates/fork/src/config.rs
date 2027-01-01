@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const FORK_CONFIG_FILE: &str = "kizra-fork.json";
 const MAX_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
 const FORK_CONFIG_BACKUP_FILE: &str = "kizra-fork.json.corrupt";
-pub(crate) const KNOWN_TOGGLE_KEYS: [&str; 19] = [
+pub(crate) const KNOWN_TOGGLE_KEYS: [&str; 20] = [
     "permissions_presets_enabled",
     "markdown_preview_parity_enabled",
     "markdown_custom_css_enabled",
@@ -22,6 +22,7 @@ pub(crate) const KNOWN_TOGGLE_KEYS: [&str; 19] = [
     "chat_copilotignore_enabled",
     "chat_skills_dirs_enabled",
     "chat_vscode_import_enabled",
+    "editor_config_import_enabled",
     "chat_custom_agents_enabled",
     "chat_participants_enabled",
     "chat_checkpoints_enabled",
@@ -760,6 +761,7 @@ mod tests {
         assert!(KNOWN_TOGGLE_KEYS.contains(&"chat_copilotignore_enabled"));
         assert!(KNOWN_TOGGLE_KEYS.contains(&"chat_skills_dirs_enabled"));
         assert!(KNOWN_TOGGLE_KEYS.contains(&"chat_vscode_import_enabled"));
+        assert!(KNOWN_TOGGLE_KEYS.contains(&"editor_config_import_enabled"));
         assert!(KNOWN_TOGGLE_KEYS.contains(&"chat_custom_agents_enabled"));
         assert!(KNOWN_TOGGLE_KEYS.contains(&"chat_participants_enabled"));
         assert!(KNOWN_TOGGLE_KEYS.contains(&"chat_checkpoints_enabled"));
@@ -767,7 +769,7 @@ mod tests {
         assert!(KNOWN_TOGGLE_KEYS.contains(&"fonts_enabled"));
         assert!(KNOWN_TOGGLE_KEYS.contains(&"app_zoom_enabled"));
         assert!(KNOWN_TOGGLE_KEYS.contains(&"git_publish_enabled"));
-        assert_eq!(KNOWN_TOGGLE_KEYS.len(), 18);
+        assert_eq!(KNOWN_TOGGLE_KEYS.len(), 20);
         let contents = r#"{"permissions_presets_enabled": "false"}"#;
         for key in KNOWN_TOGGLE_KEYS {
             assert!(!parse_bool(contents, key), "{key} should fail closed");

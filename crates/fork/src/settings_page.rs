@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use gpui::{App, ReadGlobal as _};
 
 use crate::{
-    chat_fork, chat_participants, chat_sticky, checkpoints, copilotignore, custom_agents,
-    extensions, fonts,
+    chat_fork, chat_participants, chat_sticky, checkpoints, config_import, copilotignore,
+    custom_agents, extensions, fonts,
     git_publish, markdown_preview, markdown_preview_css, new_thread_button, permissions,
     prompt_files, skills_dirs, slash_prompts, vscode, vscode_import, zoom,
 };
@@ -198,6 +198,11 @@ binary_option_fns!(
     copilotignore
 );
 binary_option_fns!(skills_dirs_current, skills_dirs_set_option, skills_dirs);
+binary_option_fns!(
+    config_import_current,
+    config_import_set_option,
+    config_import
+);
 binary_option_fns!(
     vscode_import_current,
     vscode_import_set_option,
@@ -689,7 +694,7 @@ fn title_bar_font_size_set_option(option_id: &str, cx: &mut App) -> bool {
     true
 }
 
-const FEATURES: [Feature; 27] = [
+const FEATURES: [Feature; 28] = [
     Feature {
         id: "permissions_presets_enabled",
         title: "Permission Presets",
@@ -842,6 +847,17 @@ const FEATURES: [Feature; 27] = [
         options: OFF_ON_OPTIONS,
         current: vscode_import_current,
         set_option: vscode_import_set_option,
+        exact_current: None,
+    },
+    Feature {
+        id: "editor_config_import_enabled",
+        title: "Editor Config Import",
+        description: "Allows importing user configuration from Zed and Zed Nightly during onboarding.",
+        is_enabled: config_import::enabled,
+        set_enabled: config_import::set_enabled,
+        options: OFF_ON_OPTIONS,
+        current: config_import_current,
+        set_option: config_import_set_option,
         exact_current: None,
     },
     Feature {
@@ -1321,6 +1337,7 @@ mod tests {
         assert!(feature("chat_copilotignore_enabled").is_some());
         assert!(feature("chat_skills_dirs_enabled").is_some());
         assert!(feature("chat_vscode_import_enabled").is_some());
+        assert!(feature("editor_config_import_enabled").is_some());
         assert!(feature("chat_custom_agents_enabled").is_some());
         assert!(feature("chat_participants_enabled").is_some());
         assert!(feature("chat_checkpoints_enabled").is_some());
@@ -1334,7 +1351,7 @@ mod tests {
         assert!(feature("project_panel_font_size").is_some());
         assert!(feature("title_bar_font_size").is_some());
         assert!(feature("zoom_scope").is_some());
-        assert_eq!(FEATURES.len(), 26);
+        assert_eq!(FEATURES.len(), 28);
         assert!(feature("Permission Presets").is_none());
         assert!(feature("").is_none());
     }

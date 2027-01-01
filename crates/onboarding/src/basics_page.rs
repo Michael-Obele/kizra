@@ -22,7 +22,8 @@ use ui::{
 use vim_mode_setting::VimModeSetting;
 
 use crate::{
-    ImportCursorSettings, ImportVsCodeSettings, SettingsImportState,
+    ImportCursorSettings, ImportVsCodeSettings, ImportZedNightlyConfig, ImportZedStableConfig,
+    SettingsImportState,
     theme_preview::{ThemePreviewStyle, ThemePreviewTile},
 };
 
@@ -444,7 +445,9 @@ fn render_worktree_auto_trust_switch(tab_index: &mut isize, cx: &mut App) -> imp
     SwitchField::new(
         "onboarding-auto-trust-worktrees",
         Some("Trust All Projects By Default"),
-        Some("Automatically mark all new projects as trusted to unlock all Kizra's features".into()),
+        Some(
+            "Automatically mark all new projects as trusted to unlock all Kizra's features".into(),
+        ),
         toggle_state,
         {
             let fs = <dyn Fs>::global(cx);
@@ -479,6 +482,7 @@ fn render_setting_import_button(
     label: SharedString,
     action: &dyn Action,
     imported: bool,
+    enabled: bool,
 ) -> impl IntoElement + 'static {
     let action = action.boxed_clone();
 
@@ -489,6 +493,12 @@ fn render_setting_import_button(
         .selected_style(ButtonStyle::Tinted(TintColor::Accent))
         .toggle_state(imported)
         .tab_index(tab_index)
+        .disabled(!enabled)
+        .when(!enabled, |this| {
+            this.tooltip(Tooltip::text(
+                "Enable Editor Config Import in Kizra settings to use this source",
+            ))
+        })
         .when(imported, |this| {
             this.end_icon(Icon::new(IconName::Check).size(IconSize::Small))
                 .color(Color::Success)
@@ -501,22 +511,37 @@ fn render_setting_import_button(
 
 fn render_import_settings_section(tab_index: &mut isize, cx: &mut App) -> impl IntoElement {
     let import_state = SettingsImportState::global(cx);
-    let imports: [(SharedString, &dyn Action, bool); 2] = [
+    let zed_import_enabled = kizra_fork::config_import::enabled(cx);
+    let imports: [(SharedString, &dyn Action, bool, bool); 4] = [
         (
             "VS Code".into(),
             &ImportVsCodeSettings { skip_prompt: false },
             import_state.vscode,
+            true,
         ),
         (
             "Cursor".into(),
             &ImportCursorSettings { skip_prompt: false },
             import_state.cursor,
+            true,
+        ),
+        (
+            "Zed".into(),
+            &ImportZedStableConfig,
+            false,
+            zed_import_enabled,
+        ),
+        (
+            "Zed Nightly".into(),
+            &ImportZedNightlyConfig,
+            false,
+            zed_import_enabled,
         ),
     ];
 
-    let [vscode, cursor] = imports.map(|(label, action, imported)| {
+    let import_buttons = imports.map(|(label, action, imported, enabled)| {
         *tab_index += 1;
-        render_setting_import_button(*tab_index - 1, label, action, imported)
+        render_setting_import_button(*tab_index - 1, label, action, imported, enabled)
     });
 
     h_flex()
@@ -527,13 +552,15 @@ fn render_import_settings_section(tab_index: &mut isize, cx: &mut App) -> impl I
             v_flex()
                 .gap_0p5()
                 .max_w_5_6()
-                .child(Label::new("Import Settings"))
+                .child(Label::new("Import from Another Editor"))
                 .child(
-                    Label::new("Automatically pull your settings from other editors")
-                        .color(Color::Muted),
+                    Label::new(
+                        "Import settings from VS Code or Cursor, or choose config groups from Zed",
+                    )
+                    .color(Color::Muted),
                 ),
         )
-        .child(h_flex().gap_1().child(vscode).child(cursor))
+        .child(h_flex().gap_1().children(import_buttons))
 }
 
 pub(crate) const FEATURED_AGENT_IDS: &[&str] =

@@ -53,6 +53,18 @@ pub struct ImportCursorSettings {
     pub skip_prompt: bool,
 }
 
+/// Imports settings and user config from Zed Stable.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
+#[action(namespace = zed)]
+#[serde(deny_unknown_fields)]
+pub struct ImportZedStableConfig;
+
+/// Imports settings and user config from Zed Nightly.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
+#[action(namespace = zed)]
+#[serde(deny_unknown_fields)]
+pub struct ImportZedNightlyConfig;
+
 pub const FIRST_OPEN: &str = "first_open";
 
 actions!(
@@ -171,6 +183,24 @@ pub fn init(cx: &mut App) {
                 })
                 .detach();
         });
+
+        workspace.register_action(|workspace, _: &ImportZedStableConfig, window, cx| {
+            start_zed_config_import(
+                workspace,
+                kizra_fork::config_import::ZedConfigSource::Stable,
+                window,
+                cx,
+            );
+        });
+
+        workspace.register_action(|workspace, _: &ImportZedNightlyConfig, window, cx| {
+            start_zed_config_import(
+                workspace,
+                kizra_fork::config_import::ZedConfigSource::Nightly,
+                window,
+                cx,
+            );
+        });
     })
     .detach();
 
@@ -178,6 +208,50 @@ pub fn init(cx: &mut App) {
 
     register_serializable_item::<Onboarding>(cx);
     register_serializable_item::<WelcomePage>(cx);
+}
+
+fn start_zed_config_import(
+    workspace: &mut Workspace,
+    source: kizra_fork::config_import::ZedConfigSource,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    if !kizra_fork::config_import::enabled(cx) {
+        return;
+    }
+
+    let workspace = workspace.weak_handle();
+    let fs = <dyn Fs>::global(cx);
+    window
+        .spawn(cx, async move |cx: &mut AsyncWindowContext| {
+            let Some(source_dir) =
+                kizra_fork::config_import::find_source_config_dir(source, fs.as_ref()).await
+            else {
+                let expected_paths = kizra_fork::config_import::source_config_dirs(source)
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let message =
+                    format!("Could not find {source} configuration. Checked:\n{expected_paths}");
+                if let Err(error) = cx
+                    .prompt(gpui::PromptLevel::Info, &message, None, &["OK"])
+                    .await
+                {
+                    log::warn!("Could not show config import prompt: {error}");
+                }
+                return;
+            };
+
+            if let Err(error) = workspace.update_in(cx, |workspace, window, cx| {
+                kizra_fork::config_import::open_import_modal(
+                    workspace, source, source_dir, fs, window, cx,
+                );
+            }) {
+                log::error!("Could not open {source} config import modal: {error}");
+            }
+        })
+        .detach();
 }
 
 pub fn show_onboarding_view(app_state: Arc<AppState>, cx: &mut App) -> Task<anyhow::Result<()>> {

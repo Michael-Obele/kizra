@@ -12617,6 +12617,7 @@ dependencies = [
  "fs",
  "fuzzy",
  "gpui",
+ "kizra_fork",
  "menu",
  "notifications",
  "picker",
